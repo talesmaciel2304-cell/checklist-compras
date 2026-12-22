@@ -1,0 +1,5473 @@
+'use strict';
+
+// ---------- utilidades ----------
+const WD = ['Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb', 'Dom'];
+const $ = (sel, root = document) => root.querySelector(sel);
+const esc = (s) =>
+  String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const pad = (n) => String(n).padStart(2, '0');
+const todayISO = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+};
+const shiftDate = (iso, delta) => {
+  const [y, m, d] = iso.split('-').map(Number);
+  const dt = new Date(y, m - 1, d + delta);
+  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`;
+};
+const fmtDate = (iso) => {
+  const [y, m, d] = iso.split('-');
+  return `${d}/${m}/${y}`;
+};
+const fmtDateTime = (v) =>
+  v ? new Date(v).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
+const fmtCnpj = (value) => {
+  const d = String(value || '').replace(/\D/g, '');
+  return d.length === 14 ? `${d.slice(0, 2)}.${d.slice(2, 5)}.${d.slice(5, 8)}/${d.slice(8, 12)}-${d.slice(12)}` : '';
+};
+const companyCnpjText = (company) => {
+  const cnpj = fmtCnpj(company?.cnpj || company?.companyCnpj || '');
+  return cnpj ? `CNPJ ${cnpj}` : 'CNPJ ainda não cadastrado';
+};
+const groupBy = (list, fn) => {
+  const map = new Map();
+  for (const x of list) {
+    const k = fn(x);
+    if (!map.has(k)) map.set(k, []);
+    map.get(k).push(x);
+  }
+  return [...map.entries()];
+};
+
+const ACTION_LABELS = {
+  login: 'Entrou no sistema',
+  logout: 'Saiu do sistema',
+  marcou: 'Marcou item',
+  desmarcou: 'Desmarcou item',
+  comprou: 'Deu baixa em compra',
+  desfez_compra: 'Desfez baixa de compra',
+  item_criado: 'Criou item',
+  item_editado: 'Editou item',
+  item_desativado: 'Desativou item',
+  usuario_criado: 'Criou usuário',
+  usuario_editado: 'Editou usuário',
+  senha_alterada: 'Trocou a própria senha',
+  senha_recuperacao_solicitada: 'Pediu recuperação de senha por e-mail',
+  senha_redefinida_email: 'Redefiniu a senha pelo e-mail',
+  email_alterado: 'Alterou o e-mail de recuperação',
+  empresa_criada: 'Criou empresa',
+  empresa_ativada: 'Ativou empresa',
+  empresa_desativada: 'Desativou empresa',
+  empresa_cnpj_alterado: 'Alterou o CNPJ da empresa',
+  senha_redefinida_plataforma: 'Redefiniu senha (plataforma)',
+  temperatura_ajustada: 'Ajustou temperatura de dia anterior',
+  conta_criada: 'Lançou conta no Financeiro',
+  conta_editada: 'Editou conta do Financeiro',
+  conta_baixa: 'Deu baixa em conta (pago/recebido)',
+  conta_baixa_desfeita: 'Desfez baixa de conta',
+  conta_excluida: 'Excluiu conta do Financeiro',
+  venda_registrada: 'Registrou venda/repasse',
+  venda_editada: 'Editou venda/repasse',
+  venda_excluida: 'Excluiu venda/repasse',
+  dia_fechado: 'Fechou o dia (vendas)',
+  dia_reaberto: 'Reabriu o dia (vendas)',
+};
+
+// ---------- estado ----------
+const S = {
+  token: null,
+  user: null,
+  tab: 'checklist',
+  date: todayISO(),
+  sector: null,
+  data: null, // checklist do dia
+  purchases: null,
+  items: null, // admin: itens
+  itemFilter: 'all',
+  users: null, // admin: usuários
+  logs: null,
+  companies: null,
+  mine: null, // funcionário: tarefas de hoje + não verificadas
+  alerts: null, // gestor: alertas
+  board: null, // gestor: tarefas de hoje com status
+  taskList: null, // gestor: tarefas cadastradas
+  reportRange: { from: `${todayISO().slice(0, 8)}01`, to: todayISO() },
+  reports: null,
+  taskRange: { from: `${todayISO().slice(0, 8)}01`, to: todayISO(), filter: 'todas' }, // relatório: tarefas do período
+  taskReport: null,
+  fichas: null, // fichas técnicas e itens disponíveis
+  fichaView: 'fichas', // fichas | guiado | painel | producao
+  guiado: null, // abastecer guiado das primeiras fichas + embalagens
+  embalagem: null, // contagem física, teto semanal e gasto de embalagem
+  embalagemDate: todayISO(),
+  producao: null, // produção planejada do dia escolhido
+  prodDate: null, // data da produção (padrão: amanhã)
+  notices: null, // gestor: avisos e quem leu
+  // Abas agrupadas: qual tela está aberta dentro de cada aba
+  sub: { checklist: 'checklist', items: 'itens', reports: 'relatorios', logs: 'logs', taskView: 'pessoa' },
+  camView: 'hoje', // câmara fria: hoje | producao | manut
+  camHoje: null,
+  camDate: todayISO(), // dia da temperatura que está na tela (o administrador pode voltar a dias anteriores)
+  camLotes: null,
+  camContagem: null,
+  camManut: null,
+  camAlertas: null,
+  impTpl: 'pedido', // modelo de impressão escolhido
+  impDate: todayISO(),
+  impRange: { from: `${todayISO().slice(0, 8)}01`, to: todayISO() },
+  impDays: 7,
+  impHtml: null,
+  impCsv: null,
+  impFile: 'relatorio.csv',
+  presenca: null, // administrador: presença do dia
+  presencaDate: todayISO(),
+  presencaView: 'dia', // dia | freelas | relatorio
+  presencaRange: { from: `${todayISO().slice(0, 8)}01`, to: todayISO() },
+  presencaReport: null,
+  freelancersAdmin: null,
+  about: null, // administrador: versão e histórico
+  financeiro: null, // administrador: contas a pagar e a receber
+  finView: 'contas', // dentro do Financeiro: contas | compras (compras por data) | vendas (só PJ)
+  vendasDate: todayISO(), // dia aberto em Vendas e repasse (abre em hoje)
+  vendas: null, // administrador: vendas do dia por canal e turno (PJ)
+  comprasDiaDate: todayISO(), // dia aberto em Compras por data (abre em hoje)
+  comprasDia: null, // administrador: tudo que foi comprado no dia escolhido
+  // Financeiro: cada aba (PJ, PF, Duvidoso) é um financeiro próprio e completo,
+  // com busca/mês/data só dela — nada de uma aba aparece nem filtra a outra.
+  finFilter: {
+    titularidade: 'pj',
+    // Período de pagamentos/recebimentos: já abre em hoje (inicial e final) e
+    // só muda ao tocar em Filtrar (de/ate = datas escolhidas nos campos;
+    // deAplicado/ateAplicado = período que está valendo na lista).
+    porAba: {
+      pj: { busca: '', mes: '', de: todayISO(), ate: todayISO(), deAplicado: todayISO(), ateAplicado: todayISO() },
+      pf: { busca: '', mes: '', de: todayISO(), ate: todayISO(), deAplicado: todayISO(), ateAplicado: todayISO() },
+      duvidoso: { busca: '', mes: '', de: todayISO(), ate: todayISO(), deAplicado: todayISO(), ateAplicado: todayISO() },
+    },
+  },
+  helpPrevTab: null, // aba de onde a pessoa abriu a Ajuda (para o botão Voltar)
+  helpOpen: null, // assunto aberto na Ajuda (um por vez; fechado por padrão)
+  version: null, // versão mostrada na tela de entrada
+  passwordRecovery: null, // envio de e-mail configurado no servidor? (null = ainda não sabe)
+  authView: 'login', // login | forgot | reset (telas antes de entrar)
+  resetToken: null, // token do link "redefinir senha" recebido por e-mail
+  forgotSent: false, // já pediu o link nesta visita à tela de recuperação
+};
+try {
+  S.token = localStorage.getItem('cl_token');
+} catch {
+  S.token = null;
+}
+
+function toast(msg, type = 'ok') {
+  const t = document.createElement('div');
+  t.className = `toast ${type}`;
+  t.textContent = msg;
+  document.body.appendChild(t);
+  setTimeout(() => t.remove(), 3200);
+}
+
+function setToken(token) {
+  S.token = token;
+  try {
+    if (token) localStorage.setItem('cl_token', token);
+    else localStorage.removeItem('cl_token');
+  } catch {
+    /* navegador sem armazenamento: segue só com a memória da aba */
+  }
+}
+
+// ---------- API ----------
+async function api(method, url, body) {
+  const opts = { method, headers: {} };
+  if (S.token) opts.headers.Authorization = `Bearer ${S.token}`;
+  if (body !== undefined) {
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  let res;
+  try {
+    res = await fetch(url, opts);
+  } catch {
+    throw new Error('Sem conexão com o servidor. Verifique a internet.');
+  }
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && S.token && !url.startsWith('/api/login')) {
+    resetSession();
+    render();
+    throw new Error(data.error || 'Sessão expirada. Entre novamente.');
+  }
+  if (!res.ok) throw new Error(data.error || 'Não foi possível concluir a ação');
+  return data;
+}
+
+function resetSession() {
+  setToken(null);
+  S.user = null;
+  S.data = S.purchases = S.items = S.users = S.logs = S.companies = null;
+  S.tab = 'checklist';
+}
+
+// ---------- carregamento por aba ----------
+async function loadTab(tab = S.tab) {
+  switch (tab) {
+    case 'checklist':
+      if (S.sub.checklist === 'camara') return loadTab('camara');
+      if (S.sub.checklist === 'fichas') return loadTab('fichas');
+      S.data = await api('GET', `/api/checklist?date=${S.date}`);
+      break;
+    case 'questionarios':
+      S.forms = await api('GET', '/api/forms');
+      break;
+    case 'purchases': {
+      const [pedidos, comprados] = await Promise.all([
+        api('GET', '/api/purchases'),
+        api('GET', '/api/purchases/bought'),
+      ]);
+      S.purchases = pedidos;
+      S.boughtRecent = comprados.bought;
+      S.feedback = await api('GET', '/api/requests/feedback?days=7');
+      break;
+    }
+    case 'items':
+      if (S.sub.items === 'fichas') return loadTab('fichas');
+      if (S.sub.items === 'embalagem') {
+        S.embalagem = await api('GET', `/api/embalagem?data=${S.embalagemDate}`);
+        break;
+      }
+      S.items = await api('GET', '/api/admin/items');
+      S.users = (await api('GET', '/api/admin/users')).users;
+      break;
+    case 'users':
+      S.users = (await api('GET', '/api/admin/users')).users;
+      break;
+    case 'logs':
+      if (S.sub.logs === 'presenca') return loadTab('presenca');
+      S.logs = (await api('GET', '/api/admin/logs?limit=300')).logs;
+      break;
+    case 'account':
+      if (S.user.role === 'admin') {
+        S.about = await api('GET', '/api/about');
+        S.integrations = await api('GET', '/api/integrations');
+      }
+      break;
+    case 'hoje': {
+      const [mine, msgs, bomDia] = await Promise.all([
+        api('GET', '/api/tasks/mine'),
+        api('GET', '/api/messages/today'),
+        api('GET', '/api/bom-dia'),
+      ]);
+      S.mine = mine;
+      S.msgs = msgs.messages;
+      S.bomDia = bomDia;
+      break;
+    }
+    case 'sobre':
+      S.about = await api('GET', '/api/about');
+      break;
+    case 'fichas':
+      S.fichas = await api('GET', '/api/fichas');
+      if (S.fichaView === 'guiado' && hasPerm('precos')) {
+        S.guiado = await api('GET', '/api/fichas/guiado');
+      }
+      if (S.fichaView === 'producao') {
+        if (!S.prodDate) S.prodDate = shiftDate(todayISO(), 1);
+        S.producao = await api('GET', `/api/producao?date=${S.prodDate}`);
+      }
+      break;
+    case 'camara': {
+      const [hoje, lotes, contagem, manut] = await Promise.all([
+        api('GET', `/api/camara/hoje?date=${S.camDate}`),
+        api('GET', '/api/camara/lotes'),
+        api('GET', `/api/camara/contagem?date=${todayISO()}`),
+        api('GET', '/api/camara/manutencao'),
+      ]);
+      S.camHoje = hoje;
+      S.camLotes = lotes.batches;
+      S.camContagem = contagem.items;
+      S.camManut = manut.plans;
+      S.camAlertas = null;
+      if (hasPerm('camara')) {
+        S.camAlertas = (await api('GET', '/api/camara/alertas')).alerts;
+        maybeNotifyUrgent(S.camAlertas.filter((a) => a.urgent));
+      }
+      break;
+    }
+    case 'presenca':
+      S.presenca = await api('GET', `/api/admin/presenca?date=${S.presencaDate}`);
+      S.freelancersAdmin = (await api('GET', '/api/admin/freelancers')).freelancers;
+      break;
+    case 'painel': {
+      const [alerts, board, tasks, users, types, notices] = await Promise.all([
+        api('GET', '/api/tasks/alerts'),
+        api('GET', `/api/tasks/board?date=${todayISO()}`),
+        api('GET', '/api/admin/tasks'),
+        api('GET', '/api/admin/users'),
+        api('GET', '/api/admin/task-types'),
+        hasPerm('avisos') ? api('GET', '/api/admin/notices') : Promise.resolve({ notices: [] }),
+      ]);
+      S.taskTypes = types.types;
+      S.notices = notices.notices;
+      S.alerts = alerts;
+      S.board = board;
+      S.taskList = tasks.tasks;
+      S.users = users.users;
+      S.adminMsgs = S.user.role === 'admin' ? (await api('GET', '/api/admin/messages')).messages : null;
+      maybeNotifyUrgent(alerts.alerts);
+      break;
+    }
+    case 'reports':
+      if (S.sub.reports === 'impressos') break; // a aba Impressos não precisa de dados antes de gerar
+      S.reports = await api('GET', `/api/reports?from=${S.reportRange.from}&to=${S.reportRange.to}`);
+      S.taskReport = await api('GET', `/api/reports/tarefas?from=${S.taskRange.from}&to=${S.taskRange.to}&filter=${S.taskRange.filter}`);
+      break;
+    case 'platform':
+      S.companies = (await api('GET', '/api/platform/companies')).companies;
+      break;
+    case 'financeiro': {
+      // Somente administradores: a API recusa os demais papéis (contas e
+      // compras por data, que fica dentro do Financeiro)
+      const [contas, comprasDia, vendas] = await Promise.all([
+        api('GET', '/api/admin/financeiro?situacao=todos'),
+        api('GET', `/api/admin/financeiro/compras-dia?data=${S.comprasDiaDate}`),
+        api('GET', `/api/admin/vendas?data=${S.vendasDate}`),
+      ]);
+      S.financeiro = contas;
+      S.comprasDia = comprasDia;
+      S.vendas = vendas;
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+async function goTo(tab) {
+  // Abrir o Financeiro é sempre na Pessoa Jurídica, em primeiro plano, nas
+  // Contas. Pessoa Física só aparece quando a pessoa clica na abinha dela.
+  if (tab === 'financeiro' && S.tab !== 'financeiro') {
+    S.finFilter.titularidade = 'pj';
+    S.finView = 'contas';
+  }
+  S.tab = tab;
+  render();
+  try {
+    await loadTab();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+  render();
+}
+
+function tabsFor(user) {
+  if (user.role === 'superadmin') {
+    return [
+      ['platform', 'Empresas', '🏢'],
+      ['account', 'Conta', '👤'],
+    ];
+  }
+  if (user.role === 'user') {
+    return [
+      ['hoje', 'Meu dia', '☀️'],
+      ['checklist', 'Checklist', '✅'],
+      ['purchases', 'Compras', '🛒'],
+      ['account', 'Conta', '👤'],
+    ];
+  }
+  // admin e supervisor: primeiro "Meu dia" (a própria lista); as demais abas dependem das permissões
+  const tabs = [['hoje', 'Meu dia', '☀️']];
+  if (hasPerm('tarefas', user)) tabs.push(['painel', 'Gestão', '🚨']);
+  tabs.push(['checklist', 'Checklist', '✅'], ['purchases', 'Compras', '🛒']);
+  if (hasPerm('itens', user)) tabs.push(['items', 'Itens', '🧩']);
+  if (hasPerm('relatorios', user)) tabs.push(['reports', 'Relatórios', '📊']);
+  if (user.role === 'admin') {
+    tabs.push(['financeiro', 'Financeiro', '💰'], ['questionarios', 'Questionários', '📝'], ['users', 'Usuários', '👥'], ['logs', 'Registros', '📜']);
+  }
+  tabs.push(['account', 'Conta', '👤']);
+  return tabs;
+}
+
+// ---------- telas ----------
+function viewLogin() {
+  return `
+  <div class="login">
+    <div class="card login-card">
+      <img class="logo-img" src="icon.svg" alt="Checklist de Compras">
+      <h1>Checklist de Compras</h1>
+      <form id="loginForm" class="form">
+        ${companyField()}
+        <label>Usuário
+          <input name="username" autocapitalize="off" autocomplete="username" required>
+        </label>
+        <label>Senha
+          <input name="password" type="password" autocomplete="current-password" required>
+        </label>
+        <button class="btn primary block" type="submit">Entrar</button>
+      </form>
+      <p class="center"><button type="button" class="link-btn" data-act="forgotPassword">Esqueci minha senha</button></p>
+      <p class="muted center">Versão ${esc(S.version || '')}</p>
+    </div>
+  </div>`;
+}
+
+// Recuperação de senha: pede usuário/e-mail e o sistema envia o link por e-mail.
+// Sem envio de e-mail configurado no servidor, avisa em vez de fingir que enviou.
+function viewForgot() {
+  const body = S.passwordRecovery === false
+    ? `<p>A recuperação de senha por e-mail <b>ainda não está ativada</b> neste sistema.</p>
+       <p class="muted">Peça ao administrador para redefinir a sua senha. Depois de entrar, cadastre seu e-mail em <b>Minha conta</b>: quando o envio for ativado, a recuperação passa a funcionar.</p>`
+    : S.forgotSent
+      ? `<p>Se houver uma conta com esses dados e e-mail cadastrado, enviamos um link para redefinir a senha.</p>
+         <p class="muted">Confira sua caixa de entrada e também o spam. O link vale por 30 minutos. Não chegou? Confira se o usuário está certo e tente de novo em alguns minutos.</p>`
+      : `<p class="muted">Informe a empresa e o seu usuário ou o e-mail cadastrado. Enviamos um link para você criar uma senha nova.</p>
+      <form id="forgotForm" class="form">
+        ${companyField()}
+        <label>Usuário ou e-mail cadastrado
+          <input name="identifier" autocapitalize="off" autocomplete="username" required placeholder="ex.: admin ou voce@email.com">
+        </label>
+        <button class="btn primary block" type="submit">Enviar e-mail de recuperação</button>
+      </form>`;
+  return `
+  <div class="login">
+    <div class="card login-card">
+      <img class="logo-img" src="icon.svg" alt="Checklist de Compras">
+      <h1>Recuperar senha</h1>
+      ${body}
+      <p class="center"><button type="button" class="link-btn" data-act="backToLogin">Voltar para entrar</button></p>
+      <p class="muted center">Versão ${esc(S.version || '')}</p>
+    </div>
+  </div>`;
+}
+
+// Tela aberta pelo link do e-mail (?redefinir=token): criar a senha nova
+function viewReset() {
+  return `
+  <div class="login">
+    <div class="card login-card">
+      <img class="logo-img" src="icon.svg" alt="Checklist de Compras">
+      <h1>Criar senha nova</h1>
+      <form id="resetForm" class="form">
+        <label>Nova senha (mín. 6)
+          <input name="new" type="password" autocomplete="new-password" minlength="6" required>
+        </label>
+        <label>Repita a nova senha
+          <input name="confirm" type="password" autocomplete="new-password" minlength="6" required>
+        </label>
+        <button class="btn primary block" type="submit">Salvar nova senha</button>
+      </form>
+      <p class="muted center">O link vale por 30 minutos e só pode ser usado uma vez.</p>
+      <p class="center"><button type="button" class="link-btn" data-act="backToLogin">Voltar para entrar</button></p>
+    </div>
+  </div>`;
+}
+
+function viewMustChangePassword() {
+  const u = S.user;
+  return `
+  <div class="login">
+    <div class="card login-card">
+      <img class="logo-img" src="icon.svg" alt="Checklist de Compras">
+      <h1>Crie sua senha</h1>
+      <p class="muted">Olá, <b>${esc(u.name)}</b>. Você entrou em <b>${esc(u.companyName || 'sua empresa')}</b> com uma senha provisória. Para continuar, crie agora a sua senha. Ela vale só para esta empresa.</p>
+      <form id="passForm" class="form">
+        <label>Senha provisória
+          <input name="current" type="password" autocomplete="current-password" required>
+        </label>
+        <label>Sua nova senha (mín. 6)
+          <input name="new" type="password" autocomplete="new-password" minlength="6" required>
+        </label>
+        <button class="btn primary block" type="submit">Salvar e entrar</button>
+      </form>
+      <p class="center"><button type="button" class="link-btn" data-act="logout">Sair</button></p>
+    </div>
+  </div>`;
+}
+
+function viewChecklist() {
+  const d = S.data;
+  if (!d) return '<p class="muted pad">Carregando checklist…</p>';
+  // Abas = setores que a pessoa confere (administrador e supervisor veem os três), mesmo sem itens ainda
+  const keys = (d.sectors || []).map((s) => s.key);
+  if (!keys.length) {
+    return '<div class="card pad">Nenhum item para você. Peça ao administrador para liberar seu setor ou um item personalizado.</div>';
+  }
+  if (!S.sector || !keys.includes(S.sector)) S.sector = keys[0];
+
+  const isToday = S.date === todayISO();
+
+  return `
+  <div class="datebar">
+    <button class="btn icon" data-act="day" data-delta="-1" aria-label="Dia anterior">‹</button>
+    <input type="date" id="dateInput" value="${esc(S.date)}">
+    <button class="btn icon" data-act="day" data-delta="1" aria-label="Próximo dia">›</button>
+    ${isToday ? '' : '<button class="btn small" data-act="today">Hoje</button>'}
+  </div>
+  ${keys.length > 1 ? `
+  <div class="seg">
+    ${keys.map((k) => `<button class="${k === S.sector ? 'on' : ''}" data-act="sector" data-key="${k}">${esc(sectorLabel(k))}</button>`).join('')}
+  </div>` : ''}
+  <div class="pad-top"><button class="btn primary block" data-act="reviewRequest">🧾 Revisar e confirmar solicitação</button></div>
+  <div class="search-box"><input id="itemSearch" type="search" placeholder="🔎 Buscar produto (em todos os setores)" value="${esc(S.itemQuery || '')}" autocomplete="off" aria-label="Buscar produto"></div>
+  <div id="checkList">${checkListBody(checkItems(d), !!normText(S.itemQuery))}</div>
+  `;
+}
+
+// Sem busca: itens do setor escolhido. Com busca: itens de todos os setores que contêm o texto.
+function checkItems(d) {
+  const q = normText(S.itemQuery);
+  if (q) return d.items.filter((i) => normText(i.name).includes(q));
+  return d.items.filter((i) => i.sector === S.sector);
+}
+
+function normText(s) {
+  return String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().trim();
+}
+
+function checkListBody(items, searching) {
+  const done = items.filter((i) => i.status).length;
+  const pct = items.length ? Math.round((done / items.length) * 100) : 0;
+  const isToday = S.date === todayISO();
+  // Tarefas ficam sempre num grupo próprio, no fim, separadas dos itens de estoque
+  const groupKey = (i) => (i.kind === 'tarefa'
+    ? (searching ? `${sectorLabel(i.sector)} · Tarefas` : 'Tarefas')
+    : (searching ? `${sectorLabel(i.sector)} · ${i.group || 'Itens'}` : (i.group || 'Itens')));
+  const groups = groupBy(items, groupKey)
+    .sort((a, b) => (a[0].endsWith('Tarefas') ? 1 : 0) - (b[0].endsWith('Tarefas') ? 1 : 0));
+  return `
+  <div class="progress-wrap">
+    <div class="progress"><div style="width:${pct}%"></div></div>
+    <p class="muted">${done} de ${items.length} marcados · ${fmtDate(S.date)}${isToday ? ' (hoje)' : ''} · ${WD[(new Date(S.date + 'T12:00:00').getDay() + 6) % 7]}</p>
+  </div>
+  ${groups.length ? groups.map(([g, list]) => `
+    <section class="group">
+      <h3>${esc(g)} <span>${list.filter((i) => i.status).length}/${list.length}</span></h3>
+      ${list.map(itemCard).join('')}
+    </section>`).join('') : `<p class="muted pad">${searching ? `Nenhum item encontrado para “${esc(S.itemQuery)}”.` : 'Nenhum item para este dia.'}</p>`}`;
+}
+
+// Busca: atualiza só a lista, para o campo não perder o foco ao digitar
+document.addEventListener('input', (e) => {
+  if (e.target.id !== 'itemSearch') return;
+  S.itemQuery = e.target.value;
+  const box = document.getElementById('checkList');
+  if (box && S.data) box.innerHTML = checkListBody(checkItems(S.data), !!normText(S.itemQuery));
+});
+
+function itemCard(i) {
+  const isTask = i.kind === 'tarefa';
+  // Pedido já enviado para compra e ainda não comprado: quem pode dar baixa marca Comprei ou Recusar aqui
+  const sent = !isTask && i.status === 'comprar' && i.confirmed && !i.bought;
+  if (sent) {
+    const acoes = S.user.canBuy
+      ? `<div class="btns">
+           <button class="btn ok icon-btn square-btn" data-act="bought" data-id="${i.checkId}" aria-label="Comprei" title="Comprei">✓</button>
+           <button class="btn danger icon-btn square-btn" data-act="discardPurchase" data-id="${i.checkId}" aria-label="Recusar pedido" title="Recusar pedido">✕</button>
+         </div>`
+      : '<div class="btns"><span class="tag orange">aguardando compra</span></div>';
+    return `
+    <article class="item compact list-row st-comprar">
+      <div class="name">${esc(i.name)} <span class="tag orange">Pedido enviado</span>${i.qty ? ` <span class="min-chip">${esc(i.qty)}</span>` : ''}</div>
+      ${acoes}
+      ${i.checkedBy ? `<div class="who">pedido por ${esc(i.checkedBy)} · ${fmtDateTime(i.checkedAt)}</div>` : ''}
+    </article>`;
+  }
+  const buttons = isTask
+    ? `<button class="btn ok ${i.status === 'tem' ? 'on' : ''}" data-act="mark" data-id="${i.id}" data-status="tem">✓ Feito</button>`
+    : `<button class="btn ok icon-btn ${i.status === 'tem' ? 'on' : ''}" data-act="mark" data-id="${i.id}" data-status="tem" title="Tem" aria-label="Tem">✓ Tem</button>
+       <button class="btn buy icon-btn ${i.status === 'comprar' ? 'on' : ''}" data-act="mark" data-id="${i.id}" data-status="comprar" title="Comprar" aria-label="Comprar">🛒</button>`;
+  const extra =
+    !isTask && i.status === 'comprar'
+      ? `<div class="extra">
+           <input data-field="qty" data-id="${i.id}" value="${esc(i.qty)}" placeholder="Quantidade (ex.: 2 pacotes)" aria-label="Quantidade">
+           <input data-field="note" data-id="${i.id}" value="${esc(i.note)}" placeholder="Observação" aria-label="Observação">
+         </div>`
+      : '';
+  const badges = [
+    i.personal ? '<span class="tag">Pessoal</span>' : '',
+    i.bought ? '<span class="tag green">Comprado ✔</span>' : '',
+    !i.bought && !isTask && i.status === 'comprar'
+      ? (i.confirmed ? '<span class="tag orange">Confirmado</span>' : '<span class="tag">Rascunho</span>')
+      : '',
+  ].join('');
+  const who = i.status && i.checkedBy ? `<div class="who">${esc(i.checkedBy)} · ${fmtDateTime(i.checkedAt)}</div>` : '';
+  return `
+  <article class="item compact list-row ${i.status ? `st-${i.status}` : ''}">
+    <div class="name">${esc(i.name)} ${badges}${i.minimum ? ` <span class="min-chip">Mín.: ${esc(i.minimum)}</span>` : ''}</div>
+    <div class="btns">${buttons}</div>
+    ${extra}
+    ${who}
+  </article>`;
+}
+
+// Categorias na ordem do WhatsApp: primeiro o que vai ao mercado, depois o que pedir para entregar
+function purchaseCategories() {
+  return S.purchases?.categories || [];
+}
+
+function purchaseText() {
+  const list = S.purchases?.purchases || [];
+  const cats = purchaseCategories();
+  const lines = [`*Pedido de compras - ${fmtDate(todayISO())}*`, ''];
+  const block = (via, title) => {
+    const groupsOfVia = cats.filter((c) => c.via === via);
+    const rowsOf = groupsOfVia.map((c) => [c, list.filter((p) => p.category === c.key)]).filter(([, r]) => r.length);
+    if (!rowsOf.length) return;
+    lines.push(`*${title}*`);
+    for (const [c, rows] of rowsOf) {
+      lines.push(`_${c.label}_`);
+      for (const p of rows) {
+        const extra = [p.qty, p.note].filter(Boolean).join(' - ');
+        lines.push(`- ${p.name}${extra ? ` (${extra})` : ''}`);
+      }
+    }
+    lines.push('');
+  };
+  block('mercado', '🛒 COMPRAR NO MERCADO');
+  block('entrega', '🚚 PEDIR PARA ENTREGAR');
+  return lines.join('\n').trim();
+}
+
+const SECTOR_NAMES = { cozinha: 'Cozinha', recepcao: 'Recepção / Frente de caixa', producao: 'Produção Cozinha' };
+const SECTOR_KEYS_UI = Object.keys(SECTOR_NAMES);
+function sectorLabel(key) {
+  return SECTOR_NAMES[key] || key;
+}
+
+// Uma linha por pedido. Quem pediu e quando só aparecem ao tocar no item.
+function purchaseRow(p) {
+  const open = S.purchaseOpen === p.checkId;
+  const detail = open
+    ? `<div class="purchase-detail">
+         ${p.qty ? `<div>Quantidade: <b>${esc(p.qty)}</b></div>` : ''}
+         ${p.note ? `<div>Observação: ${esc(p.note)}</div>` : ''}
+         ${p.minimum ? `<div>Mínimo: ${esc(p.minimum)}</div>` : ''}
+         <div>Setor: ${esc(sectorLabel(p.sector))}${p.group ? ` · Grupo: ${esc(p.group)}` : ''}
+         <div>Pedido por <b>${esc(p.requestedBy || '—')}</b> em ${fmtDate(p.date)}</div>
+         ${p.sentAt ? `<div>Enviado pelo WhatsApp em ${fmtDateTime(p.sentAt)}</div>` : ''}
+       </div>`
+    : '';
+  return `
+  <article class="item compact list-row clickable st-comprar ${open ? 'open' : ''}" data-act="purchaseToggle" data-id="${p.checkId}">
+    <div class="name">${esc(p.name)}${p.qty ? ` <span class="min-chip">${esc(p.qty)}</span>` : ''}${p.sentAt ? ' <span class="tag orange">Enviado</span>' : ''}</div>
+    ${S.user.canBuy ? `<div class="btns">
+      <button class="btn ok icon-btn square-btn" data-act="bought" data-id="${p.checkId}" aria-label="Comprei" title="Comprei">✓</button>
+      <button class="btn danger icon-btn square-btn" data-act="discardPurchase" data-id="${p.checkId}" aria-label="Recusar pedido" title="Recusar pedido">✕</button>
+    </div>` : ''}
+    ${detail}
+  </article>`;
+}
+
+function viewPurchases() {
+  const d = S.purchases;
+  if (!d) return '<p class="muted pad">Carregando pedidos…</p>';
+  const list = d.purchases;
+  return `
+  <div class="row-between pad-top">
+    <h2>Pedidos de compra <span class="count">${list.length}</span></h2>
+    ${list.length ? '<button class="btn small" data-act="copyList">Copiar lista</button>' : ''}
+    ${list.length && S.user.canBuy ? '<button class="btn primary small" data-act="sendOrder">📤 Enviar WhatsApp</button>' : ''}
+  </div>
+  <p class="muted">Itens marcados como “Comprar” no checklist e ainda não comprados. Depois de comprar, toque em OK para tirar da lista.</p>
+  ${list.length
+    ? purchaseSection('mercado', 'Comprar no mercado') + purchaseSection('entrega', 'Pedir para entregar')
+    : '<div class="card pad center">Nenhum pedido em aberto. 🎉</div>'}
+  ${boughtBlock()}
+  ${feedbackBlock()}
+  `;
+}
+
+// Uma seção por tipo de compra (mercado ou entrega), com uma caixa por categoria
+function purchaseSection(via, title) {
+  const list = S.purchases?.purchases || [];
+  const groups = purchaseCategories()
+    .filter((c) => c.via === via)
+    .map((c) => [c, list.filter((p) => p.category === c.key)])
+    .filter(([, rows]) => rows.length);
+  if (!groups.length) return '';
+  return `<h2 class="pad-top">${title}</h2>` + groups.map(([c, rows]) => `
+    <section class="group">
+      <h3>${esc(c.label)} <span>${rows.length}</span></h3>
+      ${rows.map((p) => purchaseRow(p)).join('')}
+    </section>`).join('');
+}
+
+// Já comprado (últimos 7 dias): sai da lista de pedidos. "Desfazer" devolve se foi engano.
+function boughtBlock() {
+  const rows = S.boughtRecent || [];
+  if (!rows.length) return '';
+  return `
+  <details class="group bought-group">
+    <summary><h3>Já comprado (últimos 7 dias) <span>${rows.length}</span></h3></summary>
+    <p class="muted">Estes itens já saíram da lista. Se foi engano, toque em “Desfazer”.</p>
+    ${rows.map((x) => `
+      <article class="item compact">
+        <div class="name">${esc(x.name)}${x.qty ? ` <span class="min-chip">${esc(x.qty)}</span>` : ''} <span class="tag green">comprado</span></div>
+        <div class="when">${fmtDateTime(x.boughtAt)}${x.boughtBy ? ` por ${esc(x.boughtBy)}` : ''}</div>
+        ${S.user.canBuy ? `<div class="btns"><button class="btn small" data-act="undoBought" data-id="${x.checkId}">Desfazer</button></div>` : ''}
+      </article>`).join('')}
+  </details>`;
+}
+
+function viewItems() {
+  const d = S.items;
+  if (!d) return '<p class="muted pad">Carregando itens…</p>';
+  const sectors = d.sectors;
+  const f = S.itemFilter;
+  const list = d.items.filter((i) => f === 'all' || i.sector === f);
+  return `
+  <div class="row-between pad-top">
+    <h2>Itens do checklist</h2>
+    <button class="btn primary small" data-act="newItem">+ Novo</button>
+  </div>
+  <div class="seg">
+    ${[{ key: 'all', label: 'Todos' }, ...sectors].map((s) => `<button class="${f === s.key ? 'on' : ''}" data-act="itemFilter" data-key="${esc(s.key)}">${esc(s.label)}</button>`).join('')}
+  </div>
+  <p class="muted">Toque em um item para editar. Itens com <b>👤</b> são personalizados para um funcionário.</p>
+  ${groupBy(list, (i) => `${i.sector}|${i.group}`).map(([key, rows]) => {
+    const [sector, group] = key.split('|');
+    return `
+    <section class="group">
+      <h3>${esc(sectorLabel(sector))} · ${esc(group || 'Itens')} <span>${rows.length}</span></h3>
+      ${rows.map((i) => `
+        <div class="row compact ${i.active ? '' : 'off'} ${i.belowMin ? 'stock-low' : ''}" data-act="editItem" data-id="${i.id}">
+          <div>
+            <div class="name">${esc(i.name)} ${i.kind === 'tarefa' ? '<span class="tag">tarefa</span>' : ''} ${i.assignedUserName ? `<span class="tag">👤 ${esc(i.assignedUserName)}</span>` : ''} ${i.active ? '' : '<span class="tag red">inativo</span>'} ${i.belowMin ? '<span class="tag red">estoque baixo · comprar</span>' : ''}</div>
+            <div class="min">${i.kind === 'tarefa' ? '' : `<span class="stock-tag ${i.belowMin ? 'low' : ''}">estoque ${fmtQty(i.stockQty)} ${esc(i.unit || 'unidade')}${i.stockMin ? ` · mín. ${fmtQty(i.stockMin)}` : ''}</span>`}
+              ${i.minimum ? `<span class="min-chip">Mín.: ${esc(i.minimum)}</span>` : ''}
+              ${hasPerm('precos') ? (i.custoEstimado
+                ? `<span class="cost-tag estimativa">preço de mercado (estimativa) ${money(i.marketCost)} / ${esc(i.unit)}</span>`
+                : `<span class="cost-tag">${i.priceHistory?.ultimo ? `último preço ${money(i.priceHistory.ultimo)} / ${esc(i.unit)}${i.priceHistory.ultimaData ? ` em ${fmtDate(i.priceHistory.ultimaData)}` : ''}` : i.cost ? `custo ${money(i.cost)} / ${esc(i.unit)}` : `sem custo · ${esc(i.unit || 'unidade')}`}</span>`) : ''}</div>
+          </div>
+          ${i.kind === 'tarefa' ? '' : `<div class="btns stock-btns">
+            <button class="btn danger icon-btn square-btn" data-act="stockDelta" data-id="${i.id}" data-delta="-1" aria-label="Baixar 1 do estoque" title="Baixar 1 (consumo)">−</button>
+            <button class="btn ok icon-btn square-btn" data-act="stockDelta" data-id="${i.id}" data-delta="1" aria-label="Somar 1 ao estoque" title="Somar 1 (entrada)">+</button>
+          </div>`}
+        </div>`).join('')}
+    </section>`;
+  }).join('')}
+  `;
+}
+
+function viewUsers() {
+  const list = S.users;
+  if (!list) return '<p class="muted pad">Carregando usuários…</p>';
+  return `
+  <div class="row-between pad-top">
+    <h2>Usuários</h2>
+    <button class="btn primary small" data-act="newUser">+ Novo</button>
+  </div>
+  <p class="muted">Setores definem o checklist de cada pessoa. “Pode dar baixa” permite marcar pedidos como comprados.</p>
+  ${list.map((u) => `
+    <div class="row ${u.active ? '' : 'off'}" data-act="editUser" data-id="${u.id}">
+      <div>
+        <div class="name">${esc(u.name)} <span class="tag">${u.role === 'admin' ? 'administrador' : u.role === 'supervisor' ? 'supervisor' : 'funcionário'}</span> ${u.canBuy ? '<span class="tag green">baixa compras</span>' : ''} ${u.active ? '' : '<span class="tag red">inativo</span>'}</div>
+        <div class="min">@${esc(u.username)} · ${u.sectors.map((s) => sectorLabel(s)).join(', ') || 'sem setor'}</div>
+        ${u.address ? `<div class="min">📍 ${esc(u.address)}</div>` : ''}
+        ${u.phone ? `<div class="min">📱 ${esc(u.phone)}</div>` : ''}
+        <div class="btns user-btns">
+          <button class="btn small" data-act="accessMsg" data-id="${u.id}">📩 Mensagem de acesso</button>
+          ${u.phone ? `<button class="btn small" data-act="whatsUser" data-phone="${esc(u.phone)}">💬 WhatsApp</button>` : ''}
+        </div>
+      </div>
+    </div>`).join('')}
+  `;
+}
+
+// Mensagem pronta de como entrar no Checklist, para o administrador mandar ao
+// usuário (WhatsApp/copiar/compartilhar). Nunca leva a senha da pessoa.
+function accessMessage(u) {
+  const first = String(u.name || '').trim().split(/\s+/)[0] || '';
+  const company = S.user?.companyName || 'a empresa';
+  const forgot = S.passwordRecovery === false
+    ? 'Esqueceu a senha? A recuperação por e-mail ainda não está ativada: peça ao administrador para redefinir a sua senha. Depois de entrar, cadastre seu e-mail em Minha conta.'
+    : 'Esqueceu a senha? Na tela de entrada, toque em "Esqueci minha senha" e siga o link que chega no seu e-mail cadastrado. Se não tiver e-mail cadastrado ou o link não chegar, peça ao administrador para redefinir a sua senha. Depois de entrar, confira seu e-mail em Minha conta.';
+  return [
+    `Olá${first ? `, ${first}` : ''}! Segue como entrar no sistema Checklist de Compras:`,
+    '',
+    location.origin,
+    '',
+    'Passo a passo:',
+    `1. Abra o link acima no celular.`,
+    `2. Em Empresa, selecione: ${company}`,
+    `3. Em Usuário, digite: ${u.username}`,
+    '4. Digite a sua senha (a que a administração te passou — ela não vai nesta mensagem) e toque em Entrar.',
+    '',
+    'Para deixar o ícone na tela de início do celular:',
+    '• iPhone: abra o link no Safari, toque no botão Compartilhar e depois em "Adicionar à Tela de Início".',
+    '• Android: abra o link no Chrome, toque no menu (⋮) e depois em "Instalar app" ou "Adicionar à tela inicial".',
+    '',
+    forgot,
+  ].join('\n');
+}
+
+function openAccessModal(u) {
+  const text = accessMessage(u);
+  S.accessMsg = { text, phone: u.phone || '', name: u.name || '' };
+  closeModal();
+  const m = document.createElement('div');
+  m.className = 'modal';
+  m.innerHTML = `
+    <div class="sheet" role="dialog" aria-modal="true" aria-label="Mensagem de acesso de ${esc(u.name)}">
+      <header><h2>Mensagem de acesso · ${esc(u.name)}</h2><button class="btn icon" data-act="closeModal" aria-label="Fechar">✕</button></header>
+      <p class="muted">Mensagem pronta de como entrar no Checklist. A senha da pessoa não vai na mensagem. O envio é você quem faz, tocando em um dos botões.</p>
+      <label class="access-msg-label">Mensagem
+        <textarea class="access-msg" readonly rows="14">${esc(text)}</textarea>
+      </label>
+      ${u.phone ? '' : '<p class="muted">Sem celular cadastrado: copie ou compartilhe a mensagem. Cadastre o celular no usuário para abrir direto no WhatsApp dele.</p>'}
+      <div class="actions access-actions">
+        <button type="button" class="btn" data-act="copyAccessMsg">📋 Copiar mensagem</button>
+        ${u.phone ? '<button type="button" class="btn primary" data-act="whatsAccessMsg">💬 Enviar no WhatsApp</button>' : ''}
+        <button type="button" class="btn" data-act="shareAccessMsg">Compartilhar</button>
+        <button type="button" class="btn" data-act="closeModal">Fechar</button>
+      </div>
+    </div>`;
+  document.body.appendChild(m);
+  m.addEventListener('click', (e) => {
+    if (e.target === m) closeModal();
+  });
+}
+
+function viewLogs() {
+  const list = S.logs;
+  if (!list) return '<p class="muted pad">Carregando registros…</p>';
+  return `
+  <div class="row-between pad-top">
+    <h2>Registros</h2>
+    <button class="btn small" data-act="refreshLogs">Atualizar</button>
+  </div>
+  <p class="muted">Quem fez o quê e quando (últimos 300).</p>
+  <div class="card list">
+    ${list.length ? list.map((l) => `
+      <div class="log">
+        <div><b>${esc(l.username || '—')}</b> · ${esc(ACTION_LABELS[l.action] || l.action)}</div>
+        ${l.detail ? `<div class="min">${esc(l.detail)}</div>` : ''}
+        <div class="when">${fmtDateTime(l.at)}</div>
+      </div>`).join('') : '<p class="muted pad">Nenhum registro ainda.</p>'}
+  </div>`;
+}
+
+function viewPlatform() {
+  const list = S.companies;
+  if (!list) return '<p class="muted pad">Carregando empresas…</p>';
+  return `
+  <div class="row-between pad-top">
+    <h2>Empresas</h2>
+    <button class="btn primary small" data-act="newCompany">+ Nova</button>
+  </div>
+  <p class="muted">Cada empresa tem seus próprios usuários, itens e registros. Ao criar, o modelo padrão (Cozinha e Recepção) é copiado para ela.</p>
+  ${list.map((c) => `
+    <div class="row ${c.active ? '' : 'off'}">
+      <div>
+        <div class="name">${esc(c.name)} <span class="tag">${esc(c.slug)}</span> ${c.active ? '' : '<span class="tag red">desativada</span>'}</div>
+        <div class="min">${c.users} usuários · ${c.items} itens ativos · ${esc(companyCnpjText(c))}</div>
+      </div>
+      <div class="btns">
+        <button class="btn small" data-act="companyCnpj" data-id="${c.id}">CNPJ</button>
+        <button class="btn small" data-act="toggleCompany" data-id="${c.id}" data-active="${c.active ? '0' : '1'}">${c.active ? 'Desativar' : 'Ativar'}</button>
+        <button class="btn small" data-act="resetPassword" data-id="${c.id}">Senha</button>
+      </div>
+    </div>`).join('')}
+  `;
+}
+
+function viewAccount() {
+  const u = S.user;
+  return `
+  <div class="pad-top">
+    <h2>Minha conta</h2>
+    <div class="card pad">
+      <div><b>${esc(u.name)}</b></div>
+      <div class="muted">@${esc(u.username)}${u.companyName ? ` · ${esc(u.companyName)}` : ''}</div>
+      <div class="muted">${u.role === 'superadmin' ? 'Administrador da plataforma' : u.role === 'admin' ? 'Administrador da empresa' : u.role === 'supervisor' ? 'Supervisor' : 'Funcionário'}</div>
+    </div>
+    <form id="passForm" class="card pad form">
+      <h3>Trocar senha</h3>
+      <label>Senha atual <input name="current" type="password" autocomplete="current-password" required></label>
+      <label>Nova senha (mín. 6) <input name="new" type="password" autocomplete="new-password" minlength="6" required></label>
+      <button class="btn primary" type="submit">Salvar nova senha</button>
+    </form>
+    <form id="emailForm" class="card pad form">
+      <h3>E-mail de recuperação de senha</h3>
+      <p class="muted">${u.email
+        ? `Se esquecer a senha, o link para criar uma nova vai para <b>${esc(u.email)}</b>.`
+        : 'Sem e-mail cadastrado, se esquecer a senha você não consegue recuperar sozinho: vai precisar do administrador.'}
+      ${S.passwordRecovery === false ? ' O envio de e-mail ainda não está ativado neste sistema; deixe o e-mail cadastrado para quando ativar.' : ''}</p>
+      <label>E-mail <input name="email" type="email" autocomplete="email" maxlength="160" value="${esc(u.email || '')}" placeholder="voce@email.com"></label>
+      <label>Senha atual (para confirmar) <input name="current" type="password" autocomplete="current-password" required></label>
+      <button class="btn primary" type="submit">Salvar e-mail</button>
+    </form>
+    ${u.role === 'admin' && u.companyName ? `
+    <form id="companyDataForm" class="card pad form">
+      <h3>Dados da empresa</h3>
+      <p class="muted"><b>${esc(u.companyName)}</b> · código ${esc(u.companySlug || '')}. O financeiro, os boletos e os relatórios desta empresa ficam neste CNPJ, separado das outras empresas.</p>
+      <label>CNPJ da empresa
+        <input name="cnpj" inputmode="numeric" autocomplete="off" maxlength="18" value="${esc(fmtCnpj(u.companyCnpj))}" placeholder="00.000.000/0000-00">
+      </label>
+      <button class="btn primary" type="submit">Salvar CNPJ</button>
+    </form>` : ''}
+    ${u.role === 'admin' ? viewIntegrations() : ''}
+    <button class="btn danger block" data-act="logout">Sair</button>
+  </div>`;
+}
+
+// Integrações (sistemas externos): chave própria, com permissão só para as áreas escolhidas
+function viewIntegrations() {
+  const d = S.integrations;
+  if (!d) return '';
+  const lista = d.integrations || [];
+  const nomes = { compras: 'compras', checklist: 'checklist', presenca: 'presença (só leitura)', tarefas: 'tarefas', financeiro: 'financeiro (contas a pagar e a receber)' };
+  return `
+  <section class="card pad">
+    <h3>Integrações</h3>
+    <p class="muted">Cada integração tem uma chave própria. Ela só faz o que estiver liberado (compras, checklist) e aparece nos Registros como “muse:nome”. Para revogar, toque em “Revogar”.</p>
+    ${lista.length ? lista.map((i) => `
+      <div class="log">
+        <b>${esc(i.name)}</b> · ${i.scopes.map((s) => esc(nomes[s] || s)).join(', ')}
+        ${i.revokedAt ? '<span class="tag red">revogada</span>' : `<button class="btn small danger" data-act="revokeIntegration" data-id="${i.id}">Revogar</button>`}
+        <div class="when">${i.lastUsedAt ? `último uso ${fmtDateTime(i.lastUsedAt)}` : 'ainda não usada'}</div>
+      </div>`).join('') : '<p class="muted">Nenhuma integração criada.</p>'}
+    <button class="btn primary small" data-act="newIntegration">+ Nova integração</button>
+  </section>`;
+}
+
+// ---------- questionários (cadastro de funcionários e freelancers) ----------
+// Perguntas escritas uma por linha. Termine com * para obrigatória e use [tipo] para o tipo da resposta.
+const FORM_TYPE_HELP = 'Tipos: [texto] (padrão), [longo], [telefone], [numero], [data], [dias] (dias da semana), [sim_nao]';
+// Modelos prontos. O administrador escolhe um, ajusta se quiser e salva.
+const FORM_MODELS = {
+  funcionario: {
+    title: 'Cadastro de funcionário',
+    questions: [
+      'Nome completo *',
+      'Data de nascimento [data] *',
+      'Endereço completo *',
+      'Telefone de contato [telefone] *',
+      'Foi indicado por alguém? (se sim, quem?) [texto]',
+      'Já trabalhou em cozinha? [sim_nao]',
+      'Onde trabalhou antes (empresa e função) [texto]',
+      'Está registrado em outra empresa atualmente? [sim_nao]',
+      'Dias da semana em que tem disponibilidade [dias] *',
+      'Turno disponível (manhã, tarde ou noite) [texto]',
+    ],
+  },
+  freelancer: {
+    title: 'Cadastro de freelancer',
+    questions: [
+      'Nome completo *',
+      'Endereço completo *',
+      'Telefone de contato [telefone] *',
+      'Tipo de serviço (cozinha, limpeza, entrega...) [texto] *',
+      'Já trabalhou em cozinha? [sim_nao]',
+      'Referência de trabalho anterior (nome e telefone) [texto]',
+      'Dias da semana em que tem disponibilidade [dias] *',
+      'Valor cobrado por diária ou hora [texto]',
+    ],
+  },
+  branco: { title: '', questions: [] },
+};
+const FORM_PRESET = FORM_MODELS.funcionario.questions.join('\n');
+
+function formQuestionsText(questions) {
+  return (questions || []).map((q) => `${q.label}${q.required ? ' *' : ''}${q.type && q.type !== 'texto' ? ` [${q.type}]` : ''}`).join('\n');
+}
+
+function parseFormQuestions(text) {
+  return String(text || '').split('\n').map((line) => line.trim()).filter(Boolean).map((line) => {
+    let s = line;
+    let type = 'texto';
+    const tm = s.match(/\[(\w+)\]\s*$/);
+    if (tm) {
+      type = tm[1];
+      s = s.slice(0, tm.index).trim();
+    }
+    let required = false;
+    if (s.endsWith('*')) {
+      required = true;
+      s = s.slice(0, -1).trim();
+    }
+    return { label: s, type, required };
+  });
+}
+
+function formLink(token) {
+  return `${location.origin}/questionario.html?t=${token}`;
+}
+
+function viewForms() {
+  const d = S.forms;
+  if (!d) return '<p class="muted pad">Carregando questionários…</p>';
+  const list = d.forms || [];
+  return `
+  <div class="row-between pad-top">
+    <h2>Questionários <span class="count">${list.length}</span></h2>
+    <button class="btn primary small" data-act="formNew">+ Novo questionário</button>
+  </div>
+  <p class="muted">Crie um formulário, copie o link e envie para a pessoa. Ela responde pelo celular, sem precisar de login. As respostas ficam aqui, só para a administração.</p>
+  ${list.length ? list.map((f) => `
+    <article class="item">
+      <div class="name">${esc(f.title)} ${f.active ? '' : '<span class="tag red">desativado</span>'} <span class="tag">${f.responses} resposta(s)</span></div>
+      <div class="who">${esc(f.questions.length)} pergunta(s) · criado em ${fmtDate(String(f.createdAt).slice(0, 10))}</div>
+      <div class="btns">
+        <button class="btn small" data-act="formLink" data-token="${esc(f.token)}">Copiar link</button>
+        <a class="btn small" href="https://wa.me/?text=${encodeURIComponent(`${f.title}: ${formLink(f.token)}`)}" target="_blank" rel="noopener">WhatsApp</a>
+        <button class="btn small" data-act="formResponses" data-id="${f.id}">Ver respostas</button>
+        <button class="btn small" data-act="formEdit" data-id="${f.id}">Editar</button>
+      </div>
+    </article>`).join('') : '<div class="card pad center">Nenhum questionário ainda. Toque em “+ Novo questionário”.</div>'}`;
+}
+
+const VIEWS = {
+  ajuda: viewHelp,
+  questionarios: viewForms,
+  checklist: viewChecklist,
+  purchases: viewPurchases,
+  items: viewItems,
+  users: viewUsers,
+  logs: viewLogs,
+  platform: viewPlatform,
+  account: viewAccount,
+};
+
+// ---------- render ----------
+// Dicas de cada aba: explicam, em linguagem simples, para que serve a tela.
+// Ficam recolhidas no topo ("Como usar esta tela") para não atrapalhar o uso.
+const HOWTO = {
+  hoje: 'Esta é a sua tela inicial. Aqui aparece o que é seu para hoje, com as tarefas do dia primeiro. Toque no círculo ao lado da tarefa quando ela estiver feita. Pendências de dias anteriores ficam no bloco “Atrasadas”. Os recados do dia aparecem destacados no topo.',
+  checklist: 'Escolha o setor no topo. Para cada item, toque em ✓ Tem se ele estiver no lugar, ou em 🛒 Comprar se precisa repor (escreva a quantidade). Para achar um produto rápido, use a busca. Quando terminar, toque em “Revisar e confirmar solicitação” para enviar o pedido de compras.',
+  questionarios: 'Crie um questionário (ex.: cadastro de funcionário ou freelancer), copie o link e envie. A pessoa responde pelo celular, sem login. As respostas aparecem em “Ver respostas”, só para a administração.',
+  purchases: 'Lista do que precisa ser comprado, separada em “Comprar no mercado” e “Pedir para entregar”. Toque no item para ver quem pediu e quando. Quem compra toca em OK depois de comprar: o item sai da lista e aparece em “Já comprado”, onde dá para desfazer. O botão “Enviar WhatsApp” manda a lista já organizada por categoria.',
+  painel: 'Acompanhe as tarefas da equipe e os alertas. “Nova tarefa” cria uma tarefa para uma pessoa ou um setor. “Recados do dia” são avisos que aparecem para a equipe nos dias que você escolher.',
+  items: 'Cadastre os produtos que aparecem no checklist, separados por setor. “Novo item” inclui um produto. Para tirar um item da lista sem apagar o histórico, desmarque “ativo”.',
+  reports: 'Escolha o período (de / até) e toque em “Gerar relatório”. Em Tarefas, use o filtro Feitas ou Pendentes. Dá para compartilhar ou imprimir o relatório.',
+  camara: 'Registre a temperatura da câmara fria duas vezes ao dia (almoço e noite). Se estiver fora da faixa, aparece em vermelho. Lotes, contagem e manutenção também ficam aqui.',
+  presenca: 'Marque quem veio: ✓ Presente, ✕ Ausente ou ⚠ Faltou (quando a pessoa tinha combinado de vir e não veio). Na falta, pode escrever o motivo.',
+  users: 'Cadastre as pessoas e escolha o cargo. Funcionário faz o checklist. Supervisor e administrador podem gerenciar, conforme as permissões marcadas. No botão Mensagem de acesso de cada usuário, você copia ou manda no WhatsApp a mensagem pronta de como a pessoa entra no sistema (sem a senha dela).',
+  logs: 'Histórico do que foi feito no sistema, com data e pessoa. Use para conferir quem fez cada coisa.',
+  financeiro: 'Abas de formulário: Pessoa Jurídica (PJ, a primeira, que abre) mostra somente as coisas da loja; mudando para a aba Pessoa Física (PF), muda tudo, com o mesmo estilo, só com as coisas pessoais; o que ainda não foi classificado fica na aba Duvidoso, sem misturar nas duas. A data inicial e a data final já vêm preenchidas com hoje: toque em Filtrar para listar os pagamentos efetuados e os recebimentos do período, com o total gasto e o total recebido — assim dá para ver o que já foi pago hoje e quanto foi. Contas a pagar, Contas a receber e Vencidos e atrasados (em vermelho) continuam mostrando as contas em aberto da aba, com filtro por mês e busca. Só administradores veem esta tela. Toque em ✓ para dar baixa quando pagar ou receber, e em ✎ para editar ou reclassificar. No botão Compras por data, dentro do Financeiro, você escolhe o dia (hoje já vem selecionado, com Anterior e Seguinte para navegar) e vê tudo que foi comprado naquele dia só da aba aberta (PJ ou PF), item por item, com fornecedor, quantidade, valor e o total do dia daquela aba, sem misturar com a outra. No botão Vendas e repasse, só na aba Pessoa Jurídica, registre a venda do dia por canal (iFood, Anota Aí, WhatsApp, balcão) e turno (almoço/janta): venda bruta separada do repasse líquido. Repasse real do iFood informado vira conta a receber PJ sem duplicar; sem informar, o líquido aparece como estimativa pela hipótese de desconto, marcada. Ao conferir o dia, toque em Fechar o dia.',
+  account: 'Aqui você troca a sua senha, cadastra o CNPJ próprio da empresa (administrador) e o e-mail de recuperação: se esquecer a senha, na tela de entrada toque em "Esqueci minha senha" e o link para criar uma nova chega nesse e-mail.',
+};
+
+function howTo(tab) {
+  const text = HOWTO[tab];
+  if (!text) return '';
+  const open = S.howOpen && S.howOpen[tab] ? 'open' : '';
+  return `<details class="howto" ${open}><summary>ℹ️ Como usar esta tela</summary><p>${esc(text)}</p></details>`;
+}
+
+// ---------- Ajuda: como usar o sistema ----------
+// Fica escondida atrás do botão discreto "❓ Ajuda" no topo: só aparece quando
+// a pessoa toca para abrir. Dentro, cada assunto é uma aba que abre e fecha
+// (uma por vez), fechada por padrão, sem poluir o uso normal do app.
+// Visível para todos os usuários logados; assunto de administrador vem marcado
+// como "só administradores" e não mostra valor nem dado de nenhuma empresa.
+const HELP_SECTIONS = [
+  ['Entrar e selecionar a empresa', '', [
+    'Na tela de entrada, primeiro selecione a sua empresa.',
+    'Depois digite o seu usuário e a sua senha e toque em Entrar. Cada empresa tem usuários, itens, estoque, compras, financeiro, tarefas e relatórios próprios: nada de uma aparece na outra.',
+    'O aparelho lembra a última empresa usada e já deixa ela selecionada na próxima entrada. Confira sempre o nome da empresa no topo da tela antes de lançar qualquer coisa.',
+    'Senha provisória: no primeiro acesso o sistema pede para você criar a sua senha antes de liberar as telas.',
+    'Para deixar o ícone na tela de início: no iPhone, abra no Safari, toque em Compartilhar e em "Adicionar à Tela de Início"; no Android, abra no Chrome, toque no menu e em "Instalar app" ou "Adicionar à tela inicial".',
+  ]],
+  ['Meu dia e tarefas', '', [
+    'É a tela inicial: mostra o que é seu para hoje, com as tarefas do dia primeiro e os recados destacados no topo.',
+    'Toque no círculo ao lado da tarefa quando ela estiver feita. O que ficou de dias anteriores aparece no bloco "Atrasadas".',
+    'Quem gerencia cria tarefas na aba Gestão, para uma pessoa ou um setor, e acompanha os alertas do que está atrasado ou sem verificar.',
+  ]],
+  ['Checklist do dia', '', [
+    'Escolha o setor no topo (ex.: Cozinha ou Recepção) e confira item por item.',
+    'Toque em ✓ Tem se o item estiver no lugar, ou em 🛒 Comprar se precisa repor, escrevendo a quantidade que falta.',
+    'Use a busca para achar um produto rápido. Quando terminar, toque em "Revisar e confirmar solicitação" para enviar o pedido: os itens marcados para comprar vão para a lista de compras.',
+  ]],
+  ['Lista de compras e baixa', '', [
+    'A aba Compras junta o que precisa ser comprado, separado em "Comprar no mercado" e "Pedir para entregar", com quem pediu e quando.',
+    'Quem comprou toca em OK no item: ele sai da lista e aparece em "Já comprado", onde dá para desfazer se foi engano.',
+    'O botão "Enviar WhatsApp" manda a lista já organizada por categoria.',
+    'Compra registrada com preço entra no estoque e no histórico de preços do item, e atualiza o custo das fichas técnicas que usam aquele insumo.',
+  ]],
+  ['Estoque e preços dos itens', '', [
+    'Na aba Itens ficam os produtos do checklist, por setor, com estoque atual, estoque mínimo e alerta quando está abaixo do mínimo.',
+    'Cada compra registrada soma a quantidade no estoque e guarda o preço pago no histórico do item (data, quantidade, preço e fornecedor).',
+    'Preço médio de mercado é estimativa e aparece com fundo laranja; a compra real substitui a estimativa automaticamente. Preço real nunca tem fundo laranja.',
+    'Para tirar um item da lista sem apagar o histórico, desmarque "ativo" no cadastro dele.',
+  ]],
+  ['Câmara fria: temperatura', '', [
+    'Registre a temperatura da câmara fria duas vezes ao dia: almoço e noite.',
+    'Se a temperatura estiver fora da faixa, ela aparece em vermelho para a equipe agir na hora.',
+    'Lotes, contagem e manutenção da câmara também ficam nessa área.',
+  ]],
+  ['Presença da equipe', '', [
+    'Marque quem veio trabalhar: ✓ Presente, ✕ Ausente ou ⚠ Faltou, quando a pessoa tinha combinado de vir e não veio. Na falta, dá para escrever o motivo.',
+    'Entrada e saída só são preenchidas quando o horário é informado de verdade; sem horário, ficam em branco.',
+    'Freelancers são cadastrados à parte e entram na mesma marcação.',
+  ]],
+  ['Fichas técnicas', '', [
+    'Cada ficha é a receita de um produto: ingredientes com quantidade, rendimento, porção e preço de venda no WhatsApp e no iFood. Cadastre os produtos da sua loja e abasteça quantidades e rendimento.',
+    'Embalagem entra por porção (pote, tampa, sacola, talher/hashi): o custo dela soma no custo de cada pote e no CMV. Sem compra registrada da embalagem, a ficha mostra "embalagem sem custo" — registre a compra em unidades para o custo entrar.',
+    'O custo de cada ingrediente vem da última compra registrada: comprou, a ficha recalcula custo, CMV, preço ideal e margem sozinha, sem clique de confirmação.',
+    'Ficha sem quantidade, sem custo, sem rendimento ou sem porção mostra o que falta e fica sem CMV e sem preço ideal: nenhum número é inventado.',
+    'Na produção de amanhã, escolha os produtos e as quantidades: o sistema explode os ingredientes, cruza com o estoque e mostra o que falta comprar ou produzir.',
+  ]],
+  ['Resultado e preços: CMV e preço ideal', 'precos', [
+    'A aba Resultado e preços, ao lado das fichas, reúne o resultado de cada produto: custo da receita e por pote, preço de venda no WhatsApp e no iFood lado a lado, receita líquida, CMV atual e margem por pote.',
+    'CMV é quanto do preço de venda o custo dos ingredientes consome. O selo mostra se está bom, em atenção ou alto, comparado com a meta da ficha.',
+    'Preço ideal é o preço que bate a meta de CMV: no WhatsApp, custo dividido pela meta; no iFood, já considerando o desconto total da plataforma, marcado como hipótese enquanto o repasse não confirmar o percentual real.',
+    'Tudo que é comprado altera o CMV: compra nova de insumo muda o custo e recalcula o resultado de todas as fichas que usam aquele insumo.',
+  ]],
+  ['Financeiro: PF, PJ e boletos', 'admin', [
+    'Só administradores veem o Financeiro e os valores. Funcionário e supervisor não veem nem a aba.',
+    'São abas de formulário separadas: Pessoa Jurídica (PJ, a primeira, que abre) mostra só as coisas da loja; Pessoa Física (PF) muda tudo, com o mesmo estilo, só com as coisas pessoais; o que ainda não foi classificado fica em Duvidoso, sem misturar.',
+    'Contas a pagar e a receber mostram o que está em aberto, com vencidos e atrasados em vermelho. Toque em ✓ para dar baixa quando pagar ou receber, e em ✎ para editar ou reclassificar.',
+    'Boleto novo entra como conta a pagar com fornecedor, valor e vencimento. Pagamento nunca é presumido: a conta continua em aberto até o administrador confirmar e dar baixa.',
+    'As datas inicial e final já vêm com hoje: toque em Filtrar para ver os pagamentos efetuados e os recebimentos do período, com o total gasto e o total recebido, e perceber o que faltou lançar.',
+  ]],
+  ['Compras por data', 'admin', [
+    'Dentro do Financeiro, no botão Compras por data, só para administradores.',
+    'Hoje já vem selecionado; use Anterior e Seguinte para navegar dia a dia, ou escolha a data no campo.',
+    'Mostra tudo que foi comprado naquele dia, item por item, com fornecedor, quantidade, valor e o total do dia, separado PJ, PF e Duvidoso.',
+    'Compra a prazo aparece uma vez só, no dia da compra; a conta a pagar dela não entra de novo na lista.',
+  ]],
+  ['Usuários e mensagem de acesso', 'admin', [
+    'Na aba Usuários, o administrador cadastra as pessoas da empresa, escolhe o cargo e as permissões, e ativa ou desativa quem saiu.',
+    'No botão Mensagem de acesso de cada usuário, o sistema monta a mensagem pronta de como a pessoa entra: link, empresa que ela deve selecionar, nome de usuário, passo a passo e instalação na tela de início. A senha da pessoa nunca vai na mensagem.',
+    'Dá para copiar, compartilhar ou abrir direto no WhatsApp da pessoa com o texto preenchido. O sistema não dispara nada sozinho: quem envia é o administrador, tocando no botão.',
+    'Esqueceu a senha: a pessoa pede ao administrador para redefinir, ou usa o link de recuperação quando o e-mail dela estiver cadastrado em Minha conta e o envio estiver ativado.',
+  ]],
+  ['O que cada perfil vê', '', [
+    'Administrador: pode tudo na empresa dele — usuários, financeiro, preços e CMV, relatórios, registros e configurações. É o único que vê o Financeiro e a aba Usuários.',
+    'Supervisor: gerencia conforme as permissões que o administrador ligar para ele (itens, preços e CMV, relatórios, tarefas, avisos, câmara fria, presença). Não vê Financeiro nem Usuários.',
+    'Funcionário: vê o próprio dia, o checklist e a lista de compras do setor dele. Não vê valores, financeiro nem dados de outra empresa.',
+    'Cada pessoa só enxerga a empresa em que entrou. Quem é administrador em mais de uma empresa escolhe a empresa na tela de entrada.',
+  ]],
+  ['Minha conta: senha e e-mail', '', [
+    'Em Conta você troca a sua senha e cadastra o e-mail de recuperação: se esquecer a senha, o link para criar uma nova chega nesse e-mail, quando o envio estiver ativado.',
+    'Administrador também cadastra ali o CNPJ próprio da empresa.',
+  ]],
+];
+
+function viewHelp() {
+  const isAdmin = S.user && S.user.role === 'admin';
+  const sections = HELP_SECTIONS.map(([title, scope, lines], i) => {
+    const tag = scope === 'admin'
+      ? '<span class="tag help-tag">só administradores</span>'
+      : scope === 'precos' && !isAdmin
+        ? '<span class="tag help-tag">quem tem permissão de preços</span>'
+        : '';
+    const open = S.helpOpen === i ? 'open' : '';
+    return `<details class="help-acc" name="ajuda" data-help="${i}" ${open}>
+      <summary><span class="help-title">${esc(title)}</span>${tag}</summary>
+      <ul>${lines.map((l) => `<li>${esc(l)}</li>`).join('')}</ul>
+    </details>`;
+  }).join('');
+  return `
+  <div class="row-between pad-top">
+    <h2>❓ Como usar o sistema</h2>
+    <button class="btn small" data-act="helpBack">‹ Voltar</button>
+  </div>
+  <p class="muted">Toque em um assunto para abrir a explicação. Toque de novo para fechar.</p>
+  ${sections}`;
+}
+
+// Guarda se a dica ficou aberta, para ela não fechar sozinha a cada toque;
+// na Ajuda, abrir um assunto fecha os outros (um por vez, tela limpa).
+document.addEventListener('toggle', (e) => {
+  if (!e.target.matches) return;
+  if (e.target.matches('details.howto')) {
+    S.howOpen = S.howOpen || {};
+    S.howOpen[S.tab] = e.target.open;
+  } else if (e.target.matches('details.help-acc')) {
+    if (e.target.open) {
+      S.helpOpen = Number(e.target.dataset.help);
+      document.querySelectorAll('details.help-acc[open]').forEach((d) => {
+        if (d !== e.target) d.open = false;
+      });
+    } else if (S.helpOpen === Number(e.target.dataset.help)) {
+      S.helpOpen = null;
+    }
+  }
+}, true);
+
+function render() {
+  const app = $('#app');
+  if (!S.user) {
+    app.innerHTML = S.authView === 'forgot' ? viewForgot() : S.authView === 'reset' ? viewReset() : viewLogin();
+    return;
+  }
+  if (S.user.mustChangePassword) {
+    app.innerHTML = viewMustChangePassword();
+    return;
+  }
+  const tabs = tabsFor(S.user);
+  const view = VIEWS[S.tab] || viewChecklist;
+  // Transição suave só ao trocar de aba (não a cada toque que redesenha a tela)
+  const enter = S.lastTab !== S.tab;
+  S.lastTab = S.tab;
+  app.innerHTML = `
+    <header class="top">
+      <img class="top-logo" src="icon.svg" alt="" aria-hidden="true">
+      <div class="brand">
+        <strong>${esc(S.user.companyName || 'Plataforma')}</strong>
+        <span>${esc(S.user.name)}</span>
+      </div>
+      <button type="button" class="help-btn ${S.tab === 'ajuda' ? 'on' : ''}" data-act="help" aria-label="Ajuda: como usar o sistema">❓ Ajuda</button>
+    </header>
+    <main class="content ${enter ? 'page-enter' : ''}">${S.tab === 'ajuda' ? '' : howTo(S.tab)}${view()}</main>
+    <nav class="bottom" aria-label="Menu">
+      ${tabs.map(([key, label, icon]) => `
+        <button class="${S.tab === key ? 'on' : ''}" data-act="tab" data-tab="${key}">
+          <span class="ico">${icon}</span><span>${label}</span>
+        </button>`).join('')}
+    </nav>`;
+}
+
+// ---------- modal ----------
+function closeModal() {
+  document.querySelectorAll('.modal').forEach((m) => m.remove());
+}
+
+function openModal(title, bodyHtml, onSave, saveLabel = 'Salvar') {
+  closeModal();
+  const m = document.createElement('div');
+  m.className = 'modal';
+  m.innerHTML = `
+    <div class="sheet" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+      <header><h2>${esc(title)}</h2><button class="btn icon" data-act="closeModal" aria-label="Fechar">✕</button></header>
+      <form class="form">
+        ${bodyHtml}
+        <div class="actions">
+          <button type="button" class="btn" data-act="closeModal">Cancelar</button>
+          <button class="btn primary" type="submit">${esc(saveLabel)}</button>
+        </div>
+      </form>
+    </div>`;
+  document.body.appendChild(m);
+  m.querySelector('form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const btn = e.target.querySelector('button[type=submit]');
+    btn.disabled = true;
+    try {
+      await onSave(new FormData(e.target));
+      closeModal();
+      toast('Salvo com sucesso');
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+      btn.disabled = false;
+    }
+  });
+  m.addEventListener('click', (e) => {
+    if (e.target === m) closeModal();
+  });
+  const first = m.querySelector('input,select');
+  if (first) first.focus();
+}
+
+function itemForm(item) {
+  const sectors = S.items.sectors;
+  const v = item || {
+    sector: S.itemFilter !== 'all' ? S.itemFilter : sectors[0].key,
+    kind: 'estoque',
+    name: '',
+    group: '',
+    category: 'mercado',
+    minimum: '',
+    days: [0, 1, 2, 3, 4, 5, 6],
+    assignedUserId: '',
+    active: true,
+  };
+  const groups = [...new Set(S.items.items.filter((i) => i.sector === v.sector).map((i) => i.group).filter(Boolean))];
+  const people = S.users || [];
+  return `
+    <label>Setor
+      <select name="sector">${sectors.map((s) => `<option value="${esc(s.key)}" ${s.key === v.sector ? 'selected' : ''}>${esc(s.label)}</option>`).join('')}</select>
+    </label>
+    <label>Tipo
+      <select name="kind">
+        <option value="estoque" ${v.kind === 'estoque' ? 'selected' : ''}>Estoque (tem / comprar)</option>
+        <option value="tarefa" ${v.kind === 'tarefa' ? 'selected' : ''}>Tarefa: feito na casa, sem compra (ex.: fundo de sacola com papelão)</option>
+      </select>
+    </label>
+    <label>Nome do item
+      <input name="name" required maxlength="150" value="${esc(v.name)}">
+    </label>
+    <label>Grupo / seção
+      <input name="group" list="groupList" maxlength="100" value="${esc(v.group)}">
+      <datalist id="groupList">${groups.map((g) => `<option value="${esc(g)}">`).join('')}</datalist>
+    </label>
+    <label>Categoria na lista de compras
+      <select name="category">${(S.items.categories || []).map((c) => `<option value="${esc(c.key)}" ${(v.category || 'mercado') === c.key ? 'selected' : ''}>${esc(c.via === 'entrega' ? `${c.label} (pedir para entregar)` : `${c.label} (mercado)`)}</option>`).join('')}</select>
+    </label>
+    <label>Quando conferir
+      <select name="frequency">
+        <option value="diaria" ${(v.frequency || 'diaria') === 'diaria' ? 'selected' : ''}>Todo dia</option>
+        <option value="semanal" ${v.frequency === 'semanal' ? 'selected' : ''}>Semanal: nos dias marcados abaixo</option>
+        <option value="mensal" ${v.frequency === 'mensal' ? 'selected' : ''}>Mensal: no dia do mês indicado abaixo</option>
+      </select>
+    </label>
+    <div class="weekdays" aria-label="Dias da semana (para frequência semanal)">
+      ${WD.map((w, i) => `<label class="chk"><input type="checkbox" name="days" value="${i}" ${(v.days || []).includes(i) ? 'checked' : ''}> ${w}</label>`).join('')}
+    </div>
+    <label>Dia do mês (para frequência mensal)
+      <input name="monthDay" type="number" min="1" max="31" inputmode="numeric" value="${v.monthDay || ''}" placeholder="ex.: 5">
+    </label>
+    <label>Quantidade mínima desejada
+      <input name="minimum" maxlength="100" value="${esc(v.minimum)}" placeholder="ex.: 2 pacotes, 10 unidades">
+    </label>
+    <div class="ing-row">
+      <label>Unidade de medida
+        <select name="unit">${(S.fichas?.units || ['unidade', 'kg', 'g', 'mg', 'litro', 'ml', 'pacote', 'pote', 'lata', 'garrafa', 'caixa', 'balde', 'maço', 'porção', 'fatia'])
+          .map((u) => `<option value="${esc(u)}" ${(v.unit || 'unidade') === u ? 'selected' : ''}>${esc(u)}</option>`).join('')}</select>
+      </label>
+      ${hasPerm('precos') ? `<label>Custo por unidade (R$)
+        <input name="cost" type="number" min="0" step="0.01" inputmode="decimal" value="${v.cost ? Number(v.cost).toFixed(2) : ''}" placeholder="ex.: 12,50">
+      </label>` : ''}
+    </div>
+    <div class="ing-row">
+      <label>Estoque atual
+        <input name="stockQty" type="number" min="0" step="any" inputmode="decimal" value="${v.stockQty ?? ''}" placeholder="ex.: 12">
+      </label>
+      <label>Estoque mínimo (alerta)
+        <input name="stockMin" type="number" min="0" step="any" inputmode="decimal" value="${v.stockMin ?? ''}" placeholder="ex.: 3">
+      </label>
+    </div>
+    ${item && hasPerm('precos') && v.priceHistory ? `<div class="price-history">
+      <b>Histórico de preços</b> · último ${money(v.priceHistory.ultimo)} · menor ${money(v.priceHistory.menor)} · maior ${money(v.priceHistory.maior)} (${v.priceHistory.registros} compra(s))
+      ${(v.priceHistory.recentes || []).map((h) => `<div class="min">${fmtDate(h.bought_on)} · ${fmtQty(h.quantity)} × ${money(h.unit_price)}${h.supplier ? ` · ${esc(h.supplier)}` : ''}</div>`).join('')}
+    </div>` : ''}
+    <label>Quem confere
+      <select name="assignedUserId">
+        <option value="">Todos do setor</option>
+        ${people.filter((u) => u.active).map((u) => `<option value="${esc(u.id)}" ${u.id === v.assignedUserId ? 'selected' : ''}>👤 ${esc(u.name)} (só ele)</option>`).join('')}
+      </select>
+    </label>
+    ${item ? `<label class="chk"><input type="checkbox" name="active" ${v.active ? 'checked' : ''}> Ativo (aparece no checklist)</label>` : ''}
+    ${item ? `<button type="button" class="btn danger block" data-act="deleteItem" data-id="${item.id}">🗑 Excluir item</button>` : ''}
+  `;
+}
+
+function formFormHtml(f, editing = false) {
+  const text = f.questions && f.questions.length ? formQuestionsText(f.questions) : FORM_PRESET;
+  return `
+    <label>Título (aparece para a pessoa)
+      <input name="title" required maxlength="120" value="${esc(f.title || FORM_MODELS.funcionario.title)}">
+    </label>
+    ${editing ? '' : `<label>Modelo pronto (preenche as perguntas)
+      <select id="formModel">
+        <option value="">Escolha um modelo…</option>
+        <option value="funcionario">Cadastro de funcionário</option>
+        <option value="freelancer">Cadastro de freelancer</option>
+        <option value="branco">Em branco (escrever do zero)</option>
+      </select>
+    </label>`}
+    <label>Texto de apresentação (opcional)
+      <textarea name="intro" maxlength="1000" rows="2">${esc(f.intro || '')}</textarea>
+    </label>
+    <label>Perguntas (uma por linha, como no papel)
+      <textarea name="questions" required rows="12" maxlength="6000">${esc(text)}</textarea>
+    </label>
+    <p class="muted">${esc(FORM_TYPE_HELP)}. Use * no fim para obrigatória. Cada linha vira uma pergunta com espaço para a resposta.</p>
+    ${editing ? `<label class="chk"><input type="checkbox" name="active" ${f.active ? 'checked' : ''}> Aceitando respostas (desmarque para fechar o link)</label>` : ''}`;
+}
+
+function formBody(fd) {
+  return {
+    title: fd.get('title'),
+    intro: fd.get('intro') || '',
+    questions: parseFormQuestions(fd.get('questions')),
+  };
+}
+
+function userForm(u) {
+  const v = u || { username: '', name: '', role: 'user', sectors: [], canBuy: false, active: true, perms: SUPERVISOR_DEFAULT_PERMS };
+  const permsAtivas = v.perms || [];
+  return `
+    ${u ? '' : `<label>Usuário (login)
+      <input name="username" required autocapitalize="off" pattern="[a-z0-9._\\-]{2,30}" title="2 a 30 letras minúsculas, números, ponto, traço ou _" value="${esc(v.username)}">
+    </label>`}
+    <label>Nome
+      <input name="name" required maxlength="100" value="${esc(v.name)}">
+    </label>
+    <label>Endereço (opcional)
+      <input name="address" maxlength="200" value="${esc(v.address || '')}" placeholder="rua, número, bairro">
+    </label>
+    <label>Celular com WhatsApp (opcional)
+      <input name="phone" type="tel" inputmode="tel" maxlength="20" value="${esc(v.phone || '')}" placeholder="DDD + número, ex.: 11 91234-5678">
+    </label>
+    <label>E-mail de recuperação de senha (opcional)
+      <input name="email" type="email" autocomplete="off" maxlength="160" value="${esc(v.email || '')}" placeholder="para onde vai o link se esquecer a senha">
+    </label>
+    ${shiftFields(v)}
+    <label>${u ? 'Nova senha (deixe em branco para manter)' : 'Senha inicial (mín. 6)'}
+      <input name="password" type="text" autocomplete="new-password" ${u ? '' : 'required minlength="6"'} placeholder="${u ? '' : 'mínimo 6 caracteres'}">
+    </label>
+    <label>Função
+      <select name="role">
+        <option value="user" ${v.role === 'user' ? 'selected' : ''}>Funcionário (confere o checklist)</option>
+        <option value="admin" ${v.role === 'admin' ? 'selected' : ''}>Administrador (gerencia tudo)</option>
+        <option value="supervisor" ${v.role === 'supervisor' ? 'selected' : ''}>Supervisor (cria tarefas, listas e alertas)</option>
+      </select>
+    </label>
+    <fieldset>
+      <legend>Setores que confere</legend>
+      ${SECTOR_KEYS_UI.map((k) => `<label class="chk"><input type="checkbox" name="sectors" value="${k}" ${v.sectors.includes(k) ? 'checked' : ''}> ${esc(sectorLabel(k))}</label>`).join('')}
+    </fieldset>
+    <fieldset id="permsBox" ${v.role === 'supervisor' ? '' : 'hidden'}>
+      <legend>Permissões do supervisor</legend>
+      <p class="min">O administrador tem tudo. Marque o que este supervisor pode fazer.</p>
+      ${PERM_OPTIONS.map(([k, label]) => `<label class="chk"><input type="checkbox" name="perms" value="${k}" ${permsAtivas.includes(k) ? 'checked' : ''}> ${esc(label)}</label>`).join('')}
+    </fieldset>
+    <label class="chk"><input type="checkbox" name="canBuy" ${v.canBuy ? 'checked' : ''}> Pode dar baixa nas compras (marcar “Comprado”)</label>
+    ${photoFieldset(v.hasPhoto, 'funcionario', u ? u.id : '')}
+    ${u ? `<label class="chk"><input type="checkbox" name="active" ${v.active ? 'checked' : ''}> Ativo (pode entrar no sistema)</label>` : ''}
+  `;
+}
+
+function companyForm() {
+  return `
+    <label>Nome da empresa <input name="name" required maxlength="100"></label>
+    <label>Código de acesso (usado no login) <input name="slug" required pattern="[a-z0-9-]{2,40}" autocapitalize="off" placeholder="ex.: caldin"></label>
+    <label>CNPJ da empresa (opcional) <input name="cnpj" inputmode="numeric" maxlength="18" placeholder="00.000.000/0000-00"></label>
+    <label>Usuário administrador <input name="adminUsername" required autocapitalize="off"></label>
+    <label>Nome do administrador <input name="adminName" required></label>
+    <label>Senha inicial do administrador (mín. 6) <input name="adminPassword" type="text" required minlength="6"></label>
+    <label class="chk"><input type="checkbox" name="useTemplate" checked> Copiar o modelo padrão (Cozinha e Recepção)</label>
+  `;
+}
+
+// ---------- ações (data-act) ----------
+const ACT = {
+  tab: (el) => goTo(el.dataset.tab),
+
+  // Ajuda escondida: só abre quando a pessoa toca no botão discreto do topo
+  help: () => {
+    if (S.tab !== 'ajuda') S.helpPrevTab = S.tab;
+    S.tab = 'ajuda';
+    render();
+  },
+  helpBack: () => goTo(S.helpPrevTab || defaultTab(S.user)),
+
+  newIntegration: () => {
+    const body = `
+      <label>Nome (ex.: automação)
+        <input name="name" required maxlength="60">
+      </label>
+      <fieldset class="chk-group">
+        <legend>Áreas liberadas</legend>
+        <label class="chk"><input type="checkbox" name="scopes" value="compras" checked> Compras (criar pedidos e dar baixa)</label>
+        <label class="chk"><input type="checkbox" name="scopes" value="checklist"> Checklist (marcar tem ou comprar)</label>
+        <label class="chk"><input type="checkbox" name="scopes" value="financeiro"> Financeiro (contas a pagar e a receber)</label>
+        <label class="chk"><input type="checkbox" name="scopes" value="presenca"> Presença (só consultar quem está e quem faltou)</label>
+        <label class="chk"><input type="checkbox" name="scopes" value="tarefas"> Tarefas (criar nova tarefa)</label>
+      </fieldset>
+      <p class="muted">Não é possível liberar usuários, senhas, relatórios ou questionários.</p>`;
+    openModal('Nova integração', body, async (fd) => {
+      const r = await api('POST', '/api/integrations', { name: fd.get('name'), scopes: fd.getAll('scopes') });
+      S.integrations = await api('GET', '/api/integrations');
+      // Mostra a chave uma única vez, depois que este modal fechar
+      setTimeout(() => openModal('Copie a chave agora', `
+        <p>Esta chave não aparece de novo. Guarde-a no lugar seguro da integração.</p>
+        <p><code class="keybox">${esc(r.token)}</code></p>`, async () => {}, 'Fechar'), 0);
+    }, 'Criar');
+  },
+
+  revokeIntegration: async (el) => {
+    if (!confirm('Revogar esta integração? Ela deixa de funcionar na hora.')) return;
+    await api('DELETE', `/api/integrations/${el.dataset.id}`);
+    S.integrations = await api('GET', '/api/integrations');
+    toast('Integração revogada');
+    render();
+  },
+
+  formNew: () => {
+    openModal('Novo questionário', formFormHtml({ title: '', intro: '', questions: [] }), async (fd) => {
+      await api('POST', '/api/forms', formBody(fd));
+      S.forms = await api('GET', '/api/forms');
+    }, 'Criar questionário');
+  },
+
+  formEdit: (el) => {
+    const f = (S.forms?.forms || []).find((x) => x.id === el.dataset.id);
+    if (!f) return;
+    openModal('Editar questionário', formFormHtml(f, true), async (fd) => {
+      await api('PUT', `/api/forms/${f.id}`, { ...formBody(fd), active: fd.has('active') });
+      S.forms = await api('GET', '/api/forms');
+    });
+  },
+
+  formLink: async (el) => {
+    const link = formLink(el.dataset.token);
+    try {
+      await navigator.clipboard.writeText(link);
+      toast('Link copiado. Pode colar no WhatsApp.');
+    } catch {
+      window.prompt('Copie o link:', link);
+    }
+  },
+
+  formResponses: async (el) => {
+    const d = await api('GET', `/api/forms/${el.dataset.id}/responses`);
+    const f = (S.forms?.forms || []).find((x) => x.id === el.dataset.id);
+    const body = d.responses.length
+      ? d.responses.map((r) => `
+          <article class="item">
+            <div class="who">Respondido em ${fmtDateTime(r.createdAt)}</div>
+            ${r.answers.map((a) => `<div><b>${esc(a.label)}:</b> ${esc(a.value || '—')}</div>`).join('')}
+            <div class="btns"><button type="button" class="btn small" data-act="formDeleteResponse" data-id="${el.dataset.id}" data-rid="${r.id}">Excluir resposta</button></div>
+          </article>`).join('')
+      : '<p class="muted">Nenhuma resposta ainda.</p>';
+    openModal(`Respostas: ${f ? f.title : ''}`, body, async () => {}, 'Fechar');
+  },
+
+  formDeleteResponse: async (el) => {
+    if (!confirm('Excluir esta resposta? Não dá para desfazer.')) return;
+    await api('DELETE', `/api/forms/${el.dataset.id}/responses/${el.dataset.rid}`);
+    S.forms = await api('GET', '/api/forms');
+    toast('Resposta excluída');
+    el.closest('.item')?.remove();
+  },
+
+  day: async (el) => {
+    S.date = shiftDate(S.date, Number(el.dataset.delta));
+    await loadTab();
+    render();
+  },
+  camDay: async (el) => {
+    const d = shiftDate(S.camDate, Number(el.dataset.delta));
+    S.camDate = d > todayISO() ? todayISO() : d;
+    await loadTab();
+    render();
+  },
+  camToday: async () => {
+    S.camDate = todayISO();
+    await loadTab();
+    render();
+  },
+  today: async () => {
+    S.date = todayISO();
+    await loadTab();
+    render();
+  },
+  sector: (el) => {
+    S.sector = el.dataset.key;
+    render();
+  },
+
+  mark: async (el) => {
+    const item = S.data.items.find((i) => i.id === el.dataset.id);
+    const status = el.dataset.status;
+    const next = item.status === status ? null : status;
+    await api('PUT', '/api/checks', {
+      itemId: item.id,
+      date: S.date,
+      status: next,
+      qty: next === 'comprar' ? item.qty : '',
+      note: next === 'comprar' ? item.note : '',
+    });
+    await loadTab();
+    render();
+  },
+
+  // Toca no item: abre ou fecha os detalhes (quem pediu e quando)
+  purchaseToggle: (el) => {
+    S.purchaseOpen = S.purchaseOpen === el.dataset.id ? null : el.dataset.id;
+    render();
+  },
+
+  bought: async (el) => {
+    await api('POST', `/api/purchases/${el.dataset.id}`, { bought: true });
+    toast('Compra registrada');
+    await loadTab();
+    render();
+  },
+
+  discardPurchase: async (el) => {
+    if (!confirm('Recusar este pedido? Ele sai da lista sem ser comprado.')) return;
+    await api('DELETE', `/api/purchases/${el.dataset.id}`);
+    toast('Pedido descartado');
+    await loadTab();
+    render();
+  },
+
+  undoBought: async (el) => {
+    if (!confirm('Desfazer a compra? O item volta para a lista de pedidos.')) return;
+    await api('POST', `/api/purchases/${el.dataset.id}`, { bought: false });
+    toast('Compra desfeita');
+    await loadTab();
+    render();
+  },
+
+  copyList: async () => {
+    const text = purchaseText();
+    try {
+      if (navigator.share) {
+        await navigator.share({ title: 'Pedido de compras', text });
+        return;
+      }
+    } catch {
+      /* usuário cancelou o compartilhamento: tenta copiar */
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      toast('Lista copiada');
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+      toast('Lista copiada');
+    }
+  },
+
+  itemFilter: (el) => {
+    S.itemFilter = el.dataset.key;
+    render();
+  },
+  newItem: () => {
+    openModal('Novo item', itemForm(null), async (fd) => {
+      await api('POST', '/api/admin/items', itemBody(fd));
+      S.items = await api('GET', '/api/admin/items');
+    });
+  },
+  editItem: (el) => {
+    const item = S.items.items.find((i) => i.id === el.dataset.id);
+    openModal('Editar item', itemForm(item), async (fd) => {
+      await api('PUT', `/api/admin/items/${item.id}`, { ...itemBody(fd), active: fd.has('active') });
+      S.items = await api('GET', '/api/admin/items');
+    });
+  },
+
+  stockDelta: async (el) => {
+    const r = await api('POST', `/api/admin/items/${el.dataset.id}/estoque`, { delta: Number(el.dataset.delta) });
+    toast(`Estoque de ${r.nome}: ${fmtQty(r.estoque)} ${r.unidade}${r.abaixoDoMinimo ? ' · abaixo do mínimo, comprar' : ''}`);
+    S.items = await api('GET', '/api/admin/items');
+    render();
+  },
+
+  newUser: () => {
+    openModal('Novo usuário', userForm(null), async (fd) => {
+      await api('POST', '/api/admin/users', userBody(fd));
+      S.users = (await api('GET', '/api/admin/users')).users;
+    });
+  },
+  editUser: (el) => {
+    const u = S.users.find((x) => x.id === el.dataset.id);
+    openModal('Editar usuário', userForm(u), async (fd) => {
+      await api('PUT', `/api/admin/users/${u.id}`, { ...userBody(fd), active: fd.has('active') });
+      S.users = (await api('GET', '/api/admin/users')).users;
+    });
+  },
+
+  // Abre o WhatsApp com o número da pessoa (acrescenta 55 para celular brasileiro sem código do país)
+  whatsUser: (el) => {
+    const digits = String(el.dataset.phone || '').replace(/\D/g, '');
+    const full = digits.length <= 11 ? `55${digits}` : digits;
+    window.open(`https://wa.me/${full}`, '_blank');
+  },
+
+  // Mensagem de acesso: monta o texto pronto de como entrar no Checklist
+  accessMsg: (el) => {
+    const u = (S.users || []).find((x) => x.id === el.dataset.id);
+    if (u) openAccessModal(u);
+  },
+  copyAccessMsg: async () => {
+    const text = S.accessMsg?.text || '';
+    try {
+      await navigator.clipboard.writeText(text);
+      toast('Mensagem copiada. Pode colar no WhatsApp.');
+    } catch {
+      const ta = document.querySelector('.access-msg');
+      if (ta) {
+        ta.focus();
+        ta.select();
+        document.execCommand('copy');
+        toast('Mensagem copiada. Pode colar no WhatsApp.');
+      }
+    }
+  },
+  whatsAccessMsg: () => {
+    const digits = String(S.accessMsg?.phone || '').replace(/\D/g, '');
+    if (!digits) return;
+    const full = digits.length <= 11 ? `55${digits}` : digits;
+    window.open(`https://wa.me/${full}?text=${encodeURIComponent(S.accessMsg.text)}`, '_blank');
+  },
+  shareAccessMsg: async () => {
+    const text = S.accessMsg?.text || '';
+    if (navigator.share) {
+      try {
+        await navigator.share({ title: 'Como entrar no Checklist de Compras', text });
+        return;
+      } catch {
+        /* cancelou o compartilhamento: cai para copiar */
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      toast('Mensagem copiada. Pode colar onde quiser.');
+    } catch {
+      window.prompt('Copie a mensagem:', text);
+    }
+  },
+
+  refreshLogs: async () => {
+    S.logs = (await api('GET', '/api/admin/logs?limit=300')).logs;
+    render();
+  },
+
+  newCompany: () => {
+    openModal('Nova empresa', companyForm(), async (fd) => {
+      await api('POST', '/api/platform/companies', {
+        name: fd.get('name'),
+        slug: fd.get('slug'),
+        cnpj: fd.get('cnpj') || '',
+        adminUsername: fd.get('adminUsername'),
+        adminName: fd.get('adminName'),
+        adminPassword: fd.get('adminPassword'),
+        useTemplate: fd.has('useTemplate'),
+      });
+      S.companies = (await api('GET', '/api/platform/companies')).companies;
+    });
+  },
+  toggleCompany: async (el) => {
+    await api('PUT', `/api/platform/companies/${el.dataset.id}`, { active: el.dataset.active === '1' });
+    S.companies = (await api('GET', '/api/platform/companies')).companies;
+    render();
+  },
+  companyCnpj: (el) => {
+    const company = S.companies.find((c) => c.id === el.dataset.id);
+    openModal(
+      `CNPJ · ${company.name}`,
+      `<p class="muted">CNPJ próprio desta empresa. Financeiro, boletos e relatórios dela ficam neste CNPJ.</p>
+       <label>CNPJ <input name="cnpj" inputmode="numeric" maxlength="18" value="${esc(fmtCnpj(company.cnpj))}" placeholder="00.000.000/0000-00"></label>`,
+      async (fd) => {
+        await api('PUT', `/api/platform/companies/${company.id}`, { cnpj: fd.get('cnpj') || '' });
+        S.companies = (await api('GET', '/api/platform/companies')).companies;
+      }
+    );
+  },
+  resetPassword: (el) => {
+    const company = S.companies.find((c) => c.id === el.dataset.id);
+    openModal(
+      `Nova senha · ${company.name}`,
+      `<label>Usuário da empresa <input name="username" required autocapitalize="off" value="admin"></label>
+       <label>Nova senha (mín. 6) <input name="password" type="text" required minlength="6"></label>`,
+      async (fd) => {
+        await api('POST', `/api/platform/companies/${company.id}/reset-password`, {
+          username: fd.get('username'),
+          password: fd.get('password'),
+        });
+      }
+    );
+  },
+
+  forgotPassword: () => {
+    S.authView = 'forgot';
+    S.forgotSent = false;
+    render();
+  },
+
+  backToLogin: () => {
+    S.authView = 'login';
+    S.resetToken = null;
+    try { history.replaceState(null, '', location.pathname); } catch { /* segue sem limpar */ }
+    render();
+  },
+
+  logout: async () => {
+    try {
+      await api('POST', '/api/logout', {});
+    } catch {
+      /* sessão já expirada */
+    }
+    resetSession();
+    render();
+  },
+
+  closeModal: () => closeModal(),
+};
+
+function itemBody(fd) {
+  return {
+    sector: fd.get('sector'),
+    kind: fd.get('kind'),
+    name: fd.get('name'),
+    group: fd.get('group'),
+    minimum: fd.get('minimum'),
+    unit: fd.get('unit') || 'unidade',
+    category: fd.get('category') || 'mercado',
+    frequency: fd.get('frequency') || 'diaria',
+    monthDay: fd.get('monthDay') || null,
+    days: fd.getAll('days').map(Number),
+    cost: fd.get('cost') || 0,
+    stockQty: fd.get('stockQty') === '' ? null : fd.get('stockQty'),
+    stockMin: fd.get('stockMin') === '' ? null : fd.get('stockMin'),
+    assignedUserId: fd.get('assignedUserId') || null,
+  };
+}
+
+function userBody(fd) {
+  return {
+    ...photoPart(fd),
+    username: fd.get('username'),
+    name: fd.get('name'),
+    address: fd.get('address') || '',
+    phone: fd.get('phone') || '',
+    email: fd.get('email') || '',
+    shiftIn: fd.get('shiftIn') || '',
+    shiftOut: fd.get('shiftOut') || '',
+    password: fd.get('password') || '',
+    role: fd.get('role'),
+    sectors: fd.getAll('sectors'),
+    perms: fd.getAll('perms'),
+    canBuy: fd.has('canBuy'),
+  };
+}
+
+document.addEventListener('click', async (e) => {
+  const el = e.target.closest('[data-act]');
+  if (!el || el.disabled) return;
+  const fn = ACT[el.dataset.act];
+  if (!fn) return;
+  try {
+    await fn(el);
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+document.addEventListener('change', async (e) => {
+  const el = e.target;
+  try {
+    if (el.id === 'dateInput') {
+      S.date = el.value || todayISO();
+      await loadTab();
+      render();
+    } else if (el.dataset.field) {
+      const id = el.dataset.id;
+      const qty = document.querySelector(`[data-field="qty"][data-id="${id}"]`)?.value ?? '';
+      const note = document.querySelector(`[data-field="note"][data-id="${id}"]`)?.value ?? '';
+      await api('PUT', '/api/checks', { itemId: id, date: S.date, status: 'comprar', qty, note });
+      await loadTab();
+      render();
+    }
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+document.addEventListener('submit', async (e) => {
+  const form = e.target;
+  if (form.id === 'loginForm') {
+    e.preventDefault();
+    const fd = new FormData(form);
+    try {
+      const data = await api('POST', '/api/login', {
+        company: fd.get('company') || '',
+        username: fd.get('username'),
+        password: fd.get('password'),
+      });
+      // Lembra a empresa neste aparelho para ela já vir selecionada na próxima entrada
+      try {
+        if (data.user.companySlug) localStorage.setItem('cl_company', data.user.companySlug);
+      } catch {
+        /* sem armazenamento: a primeira empresa da lista continua sendo o padrão */
+      }
+      setToken(data.token);
+      S.user = data.user;
+      S.sector = null;
+      S.tab = defaultTab(data.user);
+      if (data.user.mustChangePassword) render();
+      else {
+        await goTo(S.tab);
+        checkNotices();
+      }
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  } else if (form.id === 'passForm') {
+    e.preventDefault();
+    const fd = new FormData(form);
+    try {
+      await api('POST', '/api/me/password', { current: fd.get('current'), new: fd.get('new') });
+      const wasProvisional = !!S.user.mustChangePassword;
+      S.user.mustChangePassword = false;
+      toast(wasProvisional ? 'Senha criada. Bem-vindo!' : 'Senha trocada com sucesso');
+      form.reset();
+      if (wasProvisional) {
+        S.tab = defaultTab(S.user);
+        await goTo(S.tab);
+        checkNotices();
+      }
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  } else if (form.id === 'companyDataForm') {
+    e.preventDefault();
+    const fd = new FormData(form);
+    try {
+      const data = await api('PUT', '/api/admin/company', { cnpj: fd.get('cnpj') || '' });
+      S.user.companyCnpj = data.company.cnpj || '';
+      S.user.companyCnpjFormatado = data.company.cnpjFormatado || '';
+      toast(data.company.cnpj ? 'CNPJ da empresa salvo' : 'CNPJ removido');
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  } else if (form.id === 'forgotForm') {
+    e.preventDefault();
+    const fd = new FormData(form);
+    try {
+      await api('POST', '/api/forgot-password', {
+        company: fd.get('company') || '',
+        identifier: fd.get('identifier'),
+      });
+      S.forgotSent = true;
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  } else if (form.id === 'resetForm') {
+    e.preventDefault();
+    const fd = new FormData(form);
+    if (fd.get('new') !== fd.get('confirm')) {
+      toast('As senhas não são iguais. Confira e tente de novo.', 'error');
+      return;
+    }
+    try {
+      await api('POST', '/api/reset-password', { token: S.resetToken, new: fd.get('new') });
+      S.resetToken = null;
+      S.authView = 'login';
+      try { history.replaceState(null, '', location.pathname); } catch { /* segue sem limpar */ }
+      render();
+      toast('Senha nova salva. Entre com ela.');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  } else if (form.id === 'emailForm') {
+    e.preventDefault();
+    const fd = new FormData(form);
+    try {
+      const data = await api('POST', '/api/me/email', { email: fd.get('email') || '', current: fd.get('current') });
+      S.user.email = data.email;
+      toast(data.email ? 'E-mail de recuperação salvo' : 'E-mail de recuperação removido');
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+});
+
+// ================= tarefas, painel, alertas, relatórios e envio do pedido =================
+const MANAGER = ['admin', 'supervisor'];
+
+// Permissões do supervisor (o administrador liga ou desliga cada uma). Administrador tem tudo; funcionário nenhuma.
+function hasPerm(key, u = S.user) {
+  return !!u && (u.role === 'admin' || (u.role === 'supervisor' && (u.perms || []).includes(key)));
+}
+const PERM_OPTIONS = [
+  ['itens', 'Cadastrar e editar itens do checklist'],
+  ['precos', 'Ver e alterar preços, custos e CMV das fichas'],
+  ['relatorios', 'Ver e exportar relatórios'],
+  ['tarefas', 'Criar e editar tarefas, ver a aba Gestão e alertas'],
+  ['avisos', 'Publicar avisos'],
+  ['camara', 'Câmara fria: temperaturas, lotes, contagem e manutenção'],
+  ['nao_realizadas', 'Ver o relatório de tarefas não realizadas'],
+  ['presenca', 'Presença da equipe e freelancers'],
+];
+const SUPERVISOR_DEFAULT_PERMS = ['itens', 'precos', 'relatorios', 'tarefas', 'avisos', 'camara'];
+const TASK_STATUS = {
+  pendente: { label: 'Pendente', cls: 'tag' },
+  em_andamento: { label: 'Em andamento', cls: 'tag orange' },
+  feito: { label: 'Feito', cls: 'tag green' },
+  nao_realizado: { label: 'Não realizado', cls: 'tag red' },
+};
+const REC_LABEL = {
+  daily: 'Todos os dias',
+  none: 'Uma vez',
+  weekly: 'Semanal',
+  monthly: 'Mensal',
+  period: 'Período (vários dias)',
+};
+
+function defaultTab(user) {
+  if (user.role === 'superadmin') return 'platform';
+  return 'hoje'; // todos abrem o próprio dia
+}
+
+Object.assign(ACTION_LABELS, {
+  tarefa_criada: 'Criou tarefa',
+  tarefa_editada: 'Editou tarefa',
+  tarefa_desativada: 'Desativou tarefa',
+  tarefa_excluida: 'Excluiu tarefa',
+  tarefa_atualizada: 'Atualizou tarefa',
+  pedido_enviado: 'Enviou pedido de compra',
+});
+
+// Aviso no navegador para tarefas urgentes não verificadas (aparece enquanto o app estiver aberto)
+function maybeNotifyUrgent(alerts) {
+  const urgent = alerts.filter((a) => a.urgent);
+  if (!urgent.length || !('Notification' in window) || Notification.permission !== 'granted') return;
+  const key = `cl_urgent_${todayISO()}_${urgent.length}`;
+  try {
+    if (sessionStorage.getItem(key)) return;
+    sessionStorage.setItem(key, '1');
+  } catch {
+    /* sem armazenamento: avisa de novo ao recarregar */
+  }
+  new Notification('Tarefa urgente não verificada', {
+    body: urgent.map((a) => a.title).join('\n').slice(0, 200),
+    tag: 'urgente',
+  });
+}
+
+function findOcc(taskId, date) {
+  const pool = [...(S.mine?.tasks || []), ...(S.mine?.overdue || []), ...(S.board?.tasks || [])];
+  return pool.find((o) => o.taskId === taskId && o.dueDate === date);
+}
+
+function taskBtns(o) {
+  const btn = (st, label, cls) =>
+    `<button class="btn small ${cls} ${o.status === st ? 'on' : ''}" data-act="taskStatus" data-task="${o.taskId}" data-date="${o.dueDate}" data-status="${st}">${label}</button>`;
+  return `<div class="btns">${btn('em_andamento', '▶ Em andamento', 'buy')}${btn('feito', '✓ Feito', 'ok')}${o.recurrence === 'period' ? '' : btn('nao_realizado', '✕ Não realizado', '')}</div>`;
+}
+
+function taskItem(o) {
+  const st = TASK_STATUS[o.status] || TASK_STATUS.pendente;
+  const badges = [
+    o.urgent ? '<span class="tag red">URGENTE</span>' : '',
+    `<span class="${st.cls}">${st.label}</span>`,
+    o.recurrence !== 'none' ? `<span class="tag">${REC_LABEL[o.recurrence]}</span>` : '',
+    o.endDate ? `<span class="tag">Até ${fmtDate(o.endDate)}</span>` : '',
+    o.rescheduledFrom ? `<span class="tag">Remarcada de ${fmtDate(o.rescheduledFrom)}</span>` : '',
+    o.rescheduleTo ? `<span class="tag orange">Remarcada para ${fmtDate(o.rescheduleTo)}</span>` : '',
+  ].join(' ');
+  const who = o.doneAt
+    ? `<div class="who">${esc(o.doneBy || '')} · ${fmtDateTime(o.doneAt)}${o.note ? ` · ${esc(o.note)}` : ''}</div>`
+    : o.note ? `<div class="who">${esc(o.note)}</div>` : '';
+  return `
+  <article class="item ${o.urgent ? 'st-urgent' : ''} ${o.status === 'feito' ? 'st-tem' : o.status === 'nao_realizado' ? 'st-comprar' : ''}">
+    <div class="name">${o.status === 'feito' ? '<span class="check-ok" title="Feito">✓</span>' : ''}${esc(o.title)} ${badges}</div>
+    ${o.details ? `<div class="min">${esc(o.details)}</div>` : ''}
+    <div class="min">${esc(o.assignedName || sectorLabel(o.sector) || '')}</div>
+    ${taskBtns(o)}
+    ${who}
+  </article>`;
+}
+
+// Saudação pelo horário de Brasília
+function saudacao() {
+  const h = Number(new Intl.DateTimeFormat('pt-BR', { timeZone: 'America/Sao_Paulo', hour: '2-digit', hour12: false }).format(new Date()));
+  if (h < 12) return 'Bom dia';
+  if (h < 18) return 'Boa tarde';
+  return 'Boa noite';
+}
+
+// Uma tarefa na tela "Meu dia": círculo grande para marcar como feita
+function todoCard(o, { late = false } = {}) {
+  const tags = [
+    late ? `<span class="tag red">Atrasada · ${fmtDate(o.dueDate)}</span>` : '',
+    o.personal ? '<span class="tag orange">Meu lembrete</span>' : '',
+    o.status === 'em_andamento' ? '<span class="tag orange">Fazendo agora</span>' : '',
+    o.status === 'nao_realizado' ? `<span class="tag">Remarcada${o.rescheduleTo ? ` para ${fmtDate(o.rescheduleTo)}` : ''}</span>` : '',
+    o.recurrence === 'period' && o.endDate ? `<span class="tag">Até ${fmtDate(o.endDate)}</span>` : '',
+  ].join(' ');
+  const done = o.status === 'feito';
+  return `
+  <article class="todo ${done ? 'is-done' : ''} ${o.urgent ? 'is-urgent' : ''}">
+    <button class="todo-check ${done ? 'on' : ''}" data-act="taskCheck" data-task="${o.taskId}" data-date="${o.dueDate}" aria-label="${done ? 'Desmarcar' : 'Marcar como feita'}">${done ? '✓' : ''}</button>
+    <div class="todo-main">
+      <div class="todo-title">${o.urgent ? '🚨 ' : ''}${esc(o.title)}</div>
+      ${o.details ? `<div class="todo-sub">${esc(o.details)}</div>` : ''}
+      ${o.sector && !o.assignedName ? `<div class="todo-sub">${esc(sectorLabel(o.sector))}</div>` : ''}
+      ${tags ? `<div class="todo-meta">${tags}</div>` : ''}
+      ${done ? '' : `<div class="todo-actions">
+        ${o.status !== 'em_andamento' && o.recurrence !== 'period' ? `<button class="link" data-act="taskStatus" data-task="${o.taskId}" data-date="${o.dueDate}" data-status="em_andamento">▶ Estou fazendo</button>` : ''}
+        ${o.personal ? `<button class="link danger-link" data-act="personalDelete" data-id="${o.taskId}">Excluir lembrete</button>` : ''}
+        ${!o.personal && o.recurrence !== 'period' ? `<button class="link" data-act="taskNotDone" data-task="${o.taskId}" data-date="${o.dueDate}">Não vou conseguir</button>` : ''}
+      </div>`}
+    </div>
+  </article>`;
+}
+
+// Atrasadas agrupadas por tarefa (ex.: "gás fechado" não marcado em 3 dias vira um cartão com 3 datas)
+function lateGroups(late) {
+  const map = new Map();
+  for (const o of late) {
+    if (!map.has(o.taskId)) map.set(o.taskId, { title: o.title, urgent: o.urgent, personal: o.personal, taskId: o.taskId, items: [] });
+    map.get(o.taskId).items.push(o);
+  }
+  return [...map.values()].map((g) => ({ ...g, items: g.items.sort((a, b) => a.dueDate.localeCompare(b.dueDate)) }));
+}
+
+function lateCard(g) {
+  return `
+  <div class="late-card ${g.urgent ? 'is-urgent' : ''}">
+    <div class="late-head">
+      <div class="todo-title">${g.urgent ? '🚨 ' : ''}${esc(g.title)}</div>
+      ${g.personal ? `<button class="link danger-link" data-act="personalDelete" data-id="${g.taskId}">Excluir</button>` : ''}
+    </div>
+    ${g.items.map((o) => `
+      <div class="late-row">
+        <span class="late-date">${fmtDate(o.dueDate)}</span>
+        <button class="todo-check sm" data-act="taskCheck" data-task="${o.taskId}" data-date="${o.dueDate}" aria-label="Marcar como feita"></button>
+      </div>`).join('')}
+  </div>`;
+}
+
+// Mensagem de bom dia do dia: incentivo e a passagem bíblica de apoio (livro, capítulo e versículo)
+function bomDiaCard() {
+  const b = S.bomDia;
+  if (!b || !b.ref) return '';
+  return `
+  <section class="bom-dia">
+    <div class="bom-dia-title">☀️ Bom dia</div>
+    <p class="bom-dia-msg">${esc(b.mensagem)}</p>
+    <blockquote class="bom-dia-verse">“${esc(b.texto)}”</blockquote>
+    <div class="bom-dia-ref">📖 ${esc(b.ref)}</div>
+  </section>`;
+}
+
+function viewHoje() {
+  const d = S.mine;
+  if (!d) return '<p class="muted pad">Carregando seu dia…</p>';
+  const msgs = S.msgs || [];
+  const late = d.overdue || [];
+  const all = d.tasks || [];
+  const pending = all.filter((o) => o.status !== 'feito' && o.status !== 'nao_realizado');
+  const finished = all.filter((o) => o.status === 'feito' || o.status === 'nao_realizado');
+  const feitas = all.filter((o) => o.status === 'feito').length;
+  const pct = all.length ? Math.round((feitas / all.length) * 100) : 0;
+  return `
+  <section class="hello">
+    <div class="hello-top">
+      <div>
+        <div class="hello-hi">${saudacao()}, ${esc((S.user.name || '').split(' ')[0])}!</div>
+        <div class="hello-date">${fmtDate(d.date)}</div>
+      </div>
+      <button class="btn primary small" data-act="personalNew">+ Lembrete</button>
+    </div>
+    <div class="hello-progress">
+      <div class="hello-bar"><div style="width:${pct}%"></div></div>
+      <div class="hello-count">${feitas} de ${all.length} ${all.length === 1 ? 'feita' : 'feitas'} hoje</div>
+    </div>
+  </section>
+
+  ${bomDiaCard()}
+  ${msgs.map((m) => `
+    <section class="notice-day">
+      <div class="notice-day-title">📢 Recado do dia</div>
+      <div class="notice-day-text">${esc(m.text)}</div>
+      ${m.endDate !== m.startDate ? `<div class="notice-day-foot">Vale até ${fmtDate(m.endDate)}</div>` : ''}
+    </section>`).join('')}
+
+  <section class="group">
+    <h3>Para fazer hoje <span>${pending.length}</span></h3>
+    ${pending.length
+      ? pending.map((o) => todoCard(o)).join('')
+      : `<div class="card pad center cheer">${all.length ? 'Tudo feito por hoje! 🎉' : 'Nenhuma tarefa para hoje. Aproveite para organizar o dia. 🙂'}</div>`}
+  </section>
+
+  ${late.length ? `<details class="group late-box" ${late.length <= 3 ? 'open' : ''}>
+    <summary>Atrasadas e pendentes <span>${late.length}</span></summary>
+    <p class="muted">Não foram marcadas nos dias anteriores. Marque aqui quando fizer.</p>
+    ${lateGroups(late).map(lateCard).join('')}
+  </details>` : ''}
+
+  ${finished.length ? `<details class="group done-box">
+    <summary>Concluídas hoje <span>${finished.length}</span></summary>
+    ${finished.map((o) => todoCard(o)).join('')}
+  </details>` : ''}
+  `;
+}
+
+function alertCard(x) {
+  const late = x.kind === 'nao_verificado';
+  return `
+  <article class="alert ${late ? 'red' : 'orange'}">
+    <div class="name">${x.urgent ? '🚨 ' : ''}${esc(x.title)}</div>
+    <div class="min">${esc(x.assignedName || sectorLabel(x.sector) || '')} · data ${fmtDate(x.dueDate)}</div>
+    <div class="alert-msg">${late
+      ? 'NÃO VERIFICADO: a data passou sem ser feito'
+      : `NÃO REALIZADO${x.rescheduleTo ? ` · remarcado para ${fmtDate(x.rescheduleTo)}` : ''}`}${x.note ? ` · ${esc(x.note)}` : ''}</div>
+  </article>`;
+}
+
+function boardRow(o) {
+  const st = TASK_STATUS[o.status] || TASK_STATUS.pendente;
+  const done = o.status === 'feito';
+  return `
+  <div class="row board-row ${done ? 'is-done' : ''}">
+    <div class="board-main">
+      <div class="name">${done ? '<span class="check-ok" title="Feito">✓</span>' : '<span class="check-empty"></span>'}${o.urgent ? '🚨 ' : ''}${esc(o.title)} <span class="${st.cls}">${st.label}</span></div>
+      <div class="min">${esc(o.assignedName || sectorLabel(o.sector) || '')}${o.doneAt ? ` · ${esc(o.doneBy || '')} em ${fmtDateTime(o.doneAt)}` : ''}${o.rescheduleTo ? ` · remarcada para ${fmtDate(o.rescheduleTo)}` : ''}</div>
+      ${taskBtns(o)}
+    </div>
+  </div>`;
+}
+
+function taskAdminRow(t) {
+  return `
+  <div class="row ${t.active ? '' : 'off'}" data-act="editTask" data-id="${t.id}">
+    <div>
+      <div class="name">${t.urgent ? '🚨 ' : ''}${esc(t.title)} ${t.active ? '' : '<span class="tag red">inativa</span>'}</div>
+      <div class="min">${esc(t.assignedName || sectorLabel(t.sector) || '—')} · ${REC_LABEL[t.recurrence]} · a partir de ${fmtDate(t.startDate)}${t.endDate ? ` até ${fmtDate(t.endDate)}` : ''}</div>
+    </div>
+  </div>`;
+}
+
+// Recados do dia (administrador): aparecem em "Meu dia" de todos, entre as datas escolhidas
+function msgsBlock() {
+  const list = S.adminMsgs || [];
+  const hoje = todayISO();
+  return `
+  <section class="group">
+    <div class="row-between"><h3>Recados do dia</h3><button class="btn primary small" data-act="msgNew">+ Novo recado</button></div>
+    <p class="muted">Aparecem na tela "Meu dia" de todos, só nas datas escolhidas.</p>
+    ${list.length ? list.map((m) => `
+      <div class="row">
+        <div style="min-width:0">
+          <div class="name">${esc(m.text)}</div>
+          <div class="min">${m.endDate < hoje ? 'encerrado · ' : m.startDate <= hoje && m.endDate >= hoje ? '<b>valendo hoje</b> · ' : ''}${fmtDate(m.startDate)}${m.endDate !== m.startDate ? ` até ${fmtDate(m.endDate)}` : ''}</div>
+        </div>
+        <button class="btn small danger" data-act="msgDel" data-id="${m.id}">Excluir</button>
+      </div>`).join('') : '<p class="muted">Nenhum recado cadastrado.</p>'}
+  </section>`;
+}
+
+function viewPainel() {
+  const a = S.alerts;
+  const b = S.board;
+  if (!a || !b) return '<p class="muted pad">Carregando painel…</p>';
+  const late = a.alerts.filter((x) => x.kind === 'nao_verificado');
+  const notDone = a.alerts.filter((x) => x.kind === 'nao_realizado');
+  const canNotify = 'Notification' in window && Notification.permission === 'default';
+  const isAdmin = S.user.role === 'admin';
+  return `
+  <div class="row-between pad-top">
+    <h2>Gestão</h2>
+    ${canNotify ? '<button class="btn small" data-act="enableNotify">🔔 Avisos urgentes</button>' : ''}
+  </div>
+  <div class="quick-actions">
+    <button class="btn primary" data-act="newTask">＋ Nova tarefa</button>
+    ${isAdmin ? '<button class="btn" data-act="msgNew">📢 Novo recado</button>' : ''}
+  </div>
+
+  ${isAdmin ? msgsBlock() : ''}
+
+  <section class="group">
+    <div class="row-between">
+      <h3>Tarefas cadastradas <span>${(S.taskList || []).length}</span></h3>
+    </div>
+    ${groupSeg('taskView', [['pessoa', 'Por funcionário'], ['lista', 'Lista geral']])}
+    <p class="muted">Toque em uma tarefa para editar ou excluir. Tarefas inativas não aparecem para os funcionários.</p>
+    ${S.taskList
+      ? (S.sub.taskView === 'lista'
+        ? (S.taskList.map(taskAdminRow).join('') || '<p class="muted">Nenhuma tarefa cadastrada.</p>')
+        : (taskGroups(S.taskList).map(taskGroupCard).join('') || '<p class="muted">Nenhuma tarefa cadastrada.</p>'))
+      : ''}
+  </section>
+
+  ${a.alerts.length
+    ? `<section class="group"><h3 class="danger-title">⚠ Não verificado <span>${late.length}</span></h3>
+         ${late.map(alertCard).join('') || '<p class="muted">Nenhuma tarefa atrasada. ✔</p>'}
+       </section>
+       <section class="group"><h3>Não realizado <span>${notDone.length}</span></h3>
+         ${notDone.map(alertCard).join('') || '<p class="muted">Nada remarcado.</p>'}
+       </section>`
+    : '<div class="card pad center">Nenhuma tarefa atrasada. ✔</div>'}
+  <section class="group"><h3>Hoje <span>${b.tasks.length}</span></h3>
+    ${b.tasks.map(boardRow).join('') || '<p class="muted">Sem tarefas hoje.</p>'}
+  </section>
+  ${avisosBlock()}`;
+}
+
+// Tarefas cadastradas agrupadas por funcionário (tarefas sem pessoa ficam por setor)
+function taskGroups(list) {
+  const map = new Map();
+  for (const t of list) {
+    const key = t.assignedUserId ? `u|${t.assignedUserId}` : `s|${t.sector || ''}`;
+    if (!map.has(key)) {
+      map.set(key, {
+        userId: t.assignedUserId || null,
+        sector: t.assignedUserId ? null : t.sector || null,
+        label: t.assignedUserId ? t.assignedName || 'Funcionário' : sectorLabel(t.sector || '') || 'Sem setor',
+        tasks: [],
+      });
+    }
+    map.get(key).tasks.push(t);
+  }
+  return [...map.values()].sort((a, b) => (a.userId ? 0 : 1) - (b.userId ? 0 : 1) || a.label.localeCompare(b.label));
+}
+
+function taskGroupCard(g) {
+  const ativas = g.tasks.filter((t) => t.active).length;
+  return `
+  <div class="card pad task-group">
+    <div class="row-between">
+      <div style="min-width:0">
+        <div class="name">${g.userId ? '👤' : '🏷️'} ${esc(g.label)}</div>
+        <div class="min">${ativas} tarefa(s) ativa(s)${g.tasks.length > ativas ? ` · ${g.tasks.length - ativas} inativa(s)` : ''}</div>
+      </div>
+      <button class="btn small primary" data-act="newTaskFor" data-user="${esc(g.userId || '')}" data-sector="${esc(g.sector || '')}">+ Tarefa</button>
+    </div>
+    <div class="task-list">${g.tasks.map(taskAdminRow).join('')}</div>
+  </div>`;
+}
+
+function taskForm(t, pre) {
+  const v = t || { title: '', details: '', assignedUserId: '', sector: '', startDate: todayISO(), recurrence: 'none', urgent: false, active: true, ...(pre || {}) };
+  const people = (S.users || []).filter((u) => u.active);
+  const types = S.taskTypes || [];
+  const inList = types.some((x) => x.title === v.title);
+  return `
+    <label>Tarefa
+      <select name="typeTitle">
+        ${types.map((t) => `<option value="${esc(t.title)}" ${inList && t.title === v.title ? 'selected' : ''}>${esc(t.title)}</option>`).join('')}
+        <option value="__nova__" ${!types.length || (!inList && v.title) ? 'selected' : ''}>➕ Nova tarefa (digitar abaixo)</option>
+      </select>
+    </label>
+    <label id="newTitleWrap" ${!types.length || (!inList && v.title) ? '' : 'style="display:none"'}>Nome da nova tarefa
+      <input name="newTitle" maxlength="150" value="${inList ? '' : esc(v.title)}" placeholder="ex.: Conferir validade dos extintores">
+    </label>
+    <label>Detalhes (opcional)
+      <input name="details" maxlength="500" value="${esc(v.details)}">
+    </label>
+    <label>Funcionário responsável
+      <select name="assignedUserId">
+        <option value="">— nenhum (vale para o setor abaixo)</option>
+        ${people.map((u) => `<option value="${esc(u.id)}" ${u.id === v.assignedUserId ? 'selected' : ''}>👤 ${esc(u.name)}</option>`).join('')}
+      </select>
+    </label>
+    <label>Setor (usado se não houver funcionário)
+      <select name="sector">
+        <option value="">—</option>
+        ${SECTOR_KEYS_UI.map((k) => `<option value="${k}" ${k === v.sector ? 'selected' : ''}>${esc(sectorLabel(k))}</option>`).join('')}
+      </select>
+    </label>
+    <label>Data de início
+      <input name="startDate" type="date" required value="${esc(v.startDate)}">
+    </label>
+    <label>Até quando (data final, só para tarefa por período)
+      <input name="endDate" type="date" value="${esc(v.endDate || '')}">
+    </label>
+    <label>Repetição
+      <select name="recurrence">
+        ${Object.entries(REC_LABEL).map(([k, l]) => `<option value="${k}" ${k === v.recurrence ? 'selected' : ''}>${l}</option>`).join('')}
+      </select>
+    </label>
+    <label class="chk"><input type="checkbox" name="urgent" ${v.urgent ? 'checked' : ''}> Urgente (fica em destaque e gera aviso)</label>
+    ${t ? `<label class="chk"><input type="checkbox" name="active" ${v.active ? 'checked' : ''}> Ativa</label>` : ''}
+    ${t ? `<button type="button" class="btn danger block" data-act="deleteTask" data-id="${t.id}">🗑 Excluir tarefa</button>` : ''}
+  `;
+}
+
+function taskBody(fd) {
+  const pick = fd.get('typeTitle');
+  return {
+    title: pick && pick !== '__nova__' ? pick : fd.get('newTitle'),
+    endDate: fd.get('endDate') || null,
+    details: fd.get('details') || '',
+    assignedUserId: fd.get('assignedUserId') || null,
+    sector: fd.get('sector') || null,
+    startDate: fd.get('startDate'),
+    recurrence: fd.get('recurrence'),
+    urgent: fd.has('urgent'),
+  };
+}
+
+function openNotDone(taskId, date) {
+  const next = shiftDate(date, 1);
+  openModal(
+    'Não realizada',
+    `<p class="muted">Quando a tarefa será feita?</p>
+     <label>Nova data
+       <input name="newDate" type="date" required min="${next}" value="${next}">
+     </label>
+     <label>Motivo (opcional)
+       <input name="note" maxlength="300" placeholder="ex.: falta de material">
+     </label>`,
+    async (fd) => {
+      await api('PUT', `/api/tasks/${taskId}/occurrence`, {
+        date,
+        status: 'nao_realizado',
+        newDate: fd.get('newDate'),
+        note: fd.get('note') || '',
+      });
+      await loadTab();
+    }
+  );
+}
+
+function viewReports() {
+  const range = S.reportRange;
+  const form = `
+  <form id="reportForm" class="card pad form pad-top">
+    <h2>Relatórios</h2>
+    <p class="muted">${esc(S.user.companyName || '')} · ${esc(companyCnpjText(S.user))}</p>
+    <label>De <input name="from" type="date" required value="${esc(range.from)}"></label>
+    <label>Até <input name="to" type="date" required value="${esc(range.to)}"></label>
+    <button class="btn primary block" type="submit">Gerar relatório</button>
+  </form>`;
+  const r = S.reports;
+  if (!r) return `${form}<p class="muted pad">Carregando…</p>`;
+  const tr = S.taskRange;
+  const tasks = S.taskReport ? S.taskReport.tasks : [];
+  const list = (rows, fn, empty) =>
+    rows.length ? `<div class="card list">${rows.map(fn).join('')}</div>` : `<div class="card pad muted">${empty}</div>`;
+  return `${form}
+  <section class="group"><h3>Mais pedidos <span>${r.topItems.length}</span></h3>
+    ${list(r.topItems, (t, i) => `<div class="log rank-row"><span class="rank">${i + 1}.</span><span class="rank-main"><b>${esc(t.name)}</b><span class="when">${esc(sectorLabel(t.sector))}</span></span><span class="rank-times">${t.times}×</span></div>`, 'Nenhum pedido no período.')}
+  </section>
+  <section class="group"><h3>Produtos pedidos para comprar <span>${r.requested.length}</span></h3>
+    ${list(r.requested, (x) => `<div class="log"><b>${esc(x.name)}</b>
+      ${x.bought ? '<span class="tag green">comprado</span>' : x.sentAt ? '<span class="tag orange">enviado</span>' : '<span class="tag">aguardando</span>'}
+      <div class="min">${esc(x.qty || '')}${x.note ? ` · ${esc(x.note)}` : ''}</div>
+      <div class="when">${fmtDate(x.date)} · pedido por ${esc(x.requestedBy || '—')}</div></div>`, 'Nenhum pedido no período.')}
+  </section>
+  <section class="group"><h3>Itens comprados <span>${r.bought.length}</span></h3>
+    ${list(r.bought, (x) => `<div class="log"><b>${esc(x.name)}</b>${x.qty ? ` · ${esc(x.qty)}` : ''}
+      <div class="when">comprado em ${fmtDateTime(x.boughtAt)} por ${esc(x.boughtBy || '—')}</div></div>`, 'Nenhuma compra no período.')}
+  </section>
+  <form id="taskReportForm" class="card pad form">
+    <h3>Tarefas do período</h3>
+    <label>De <input name="from" type="date" required value="${esc(tr.from)}"></label>
+    <label>Até <input name="to" type="date" required value="${esc(tr.to)}"></label>
+    <label>Mostrar
+      <select name="filter">
+        <option value="todas" ${tr.filter === 'todas' ? 'selected' : ''}>Todas</option>
+        <option value="feitas" ${tr.filter === 'feitas' ? 'selected' : ''}>Feitas</option>
+        <option value="pendentes" ${tr.filter === 'pendentes' ? 'selected' : ''}>Pendentes (não feitas)</option>
+      </select>
+    </label>
+    <button class="btn primary block" type="submit">Filtrar tarefas</button>
+  </form>
+  <section class="group"><h3>${{ todas: 'Tarefas', feitas: 'Tarefas feitas', pendentes: 'Tarefas pendentes' }[tr.filter]} <span>${tasks.length}</span></h3>
+    ${list(tasks, (o) => {
+      const st = TASK_STATUS[o.status] || TASK_STATUS.pendente;
+      const feita = o.status === 'feito';
+      return `<div class="log"><b>${esc(o.title)}</b> <span class="${feita ? 'tag green' : st.cls}">${feita ? 'feito' : st.label}</span>
+        <div class="when">data ${fmtDate(o.date)} · ${esc(o.assignedName || sectorLabel(o.sector) || '—')}${feita ? ` · ${esc(o.doneBy || '—')} · ${fmtDateTime(o.doneAt)}` : ''}${o.rescheduleTo ? ` · remarcada para ${fmtDate(o.rescheduleTo)}` : ''}</div></div>`;
+    }, tr.filter === 'pendentes' ? 'Nenhuma tarefa pendente no período. 🎉' : 'Nenhuma tarefa no período.')}
+  </section>
+  ${r.tasks.notDone ? `<section class="group"><h3>Tarefas não feitas <span>${r.tasks.notDone.length}</span></h3>
+    ${list(r.tasks.notDone, (o) => {
+      const st = TASK_STATUS[o.status] || TASK_STATUS.pendente;
+      return `<div class="log"><b>${esc(o.title)}</b> <span class="${st.cls}">${st.label}</span>
+        <div class="when">data ${fmtDate(o.dueDate)} · ${esc(o.assignedName || sectorLabel(o.sector) || '—')}${o.rescheduleTo ? ` · remarcada para ${fmtDate(o.rescheduleTo)}` : ''}</div></div>`;
+    }, 'Nenhuma tarefa atrasada no período.')}
+  </section>` : ''}`;
+}
+
+function viewSobre() {
+  const a = S.about;
+  if (!a) return '<p class="muted pad">Carregando…</p>';
+  return `
+  <div class="pad-top">
+    <h2>Sobre</h2>
+    <div class="card pad">
+      <div><b>Checklist de Compras</b></div>
+      <div class="muted">Versão <b>${esc(a.version)}</b></div>
+      <div class="muted">Histórico de alterações, da mais recente para a mais antiga</div>
+    </div>
+  </div>
+  ${a.changelog.map((r) => `
+    <section class="group">
+      <h3>Versão ${esc(r.version)} <span>${fmtDate(r.date)} às ${esc(r.time)}</span></h3>
+      <div class="card pad">
+        <ul class="changes">${r.changes.map((c) => `<li>${esc(c)}</li>`).join('')}</ul>
+      </div>
+    </section>`).join('')}
+  `;
+}
+
+Object.assign(VIEWS, { hoje: viewHoje, painel: viewPainel, reports: viewReports, sobre: viewSobre });
+
+Object.assign(ACT, {
+  taskStatus: async (el) => {
+    const { task: taskId, date, status } = el.dataset;
+    if (status === 'nao_realizado') return openNotDone(taskId, date);
+    const o = findOcc(taskId, date);
+    const next = o && o.status === status ? 'pendente' : status; // clicar de novo desmarca
+    await api('PUT', `/api/tasks/${taskId}/occurrence`, { date, status: next });
+    await loadTab();
+    render();
+  },
+
+  // Marcar como feita (toque de novo para desmarcar)
+  taskCheck: async (el) => {
+    const { task: taskId, date } = el.dataset;
+    const o = findOcc(taskId, date);
+    const done = o && o.status === 'feito';
+    await api('PUT', `/api/tasks/${taskId}/occurrence`, { date, status: done ? 'pendente' : 'feito' });
+    await loadTab();
+    render();
+  },
+
+  taskNotDone: (el) => openNotDone(el.dataset.task, el.dataset.date),
+
+  personalNew: () => {
+    openModal(
+      'Novo lembrete',
+      `<label>O que precisa ser feito
+         <input name="title" required maxlength="150" placeholder="ex.: Comprar embalagem">
+       </label>
+       <label>Dia em que quer ser lembrado
+         <input name="date" type="date" required value="${todayISO()}">
+       </label>
+       <label>Detalhes (opcional)
+         <input name="details" maxlength="500">
+       </label>`,
+      async (fd) => {
+        await api('POST', '/api/tasks/personal', { title: fd.get('title'), date: fd.get('date'), details: fd.get('details') || '' });
+        await loadTab();
+        render();
+      }
+    );
+  },
+
+  personalDelete: async (el) => {
+    if (!confirm('Excluir este lembrete?')) return;
+    await api('DELETE', `/api/tasks/personal/${el.dataset.id}`);
+    await loadTab();
+    render();
+  },
+
+  msgNew: () => {
+    const hoje = todayISO();
+    openModal(
+      'Novo recado do dia',
+      `<label>Recado
+         <textarea name="text" required maxlength="500" placeholder="ex.: Semana de muito movimento, capricho na limpeza!"></textarea>
+       </label>
+       <label>Mostrar a partir de
+         <input name="startDate" type="date" required value="${hoje}">
+       </label>
+       <label>Até
+         <input name="endDate" type="date" required value="${shiftDate(hoje, 6)}">
+       </label>
+       <p class="muted">Para um só dia, use a mesma data nos dois campos. Para uma semana, deixe 6 dias depois.</p>`,
+      async (fd) => {
+        await api('POST', '/api/admin/messages', { text: fd.get('text'), startDate: fd.get('startDate'), endDate: fd.get('endDate') });
+        await loadTab();
+        render();
+      }
+    );
+  },
+
+  msgDel: async (el) => {
+    if (!confirm('Excluir este recado?')) return;
+    await api('DELETE', `/api/admin/messages/${el.dataset.id}`);
+    await loadTab();
+    render();
+  },
+
+  sendOrder: async () => {
+    const list = S.purchases?.purchases || [];
+    if (!list.length) return toast('Não há itens para enviar', 'error');
+    if (!confirm(`Enviar a lista com ${list.length} item(ns) pelo WhatsApp?`)) return;
+    // Abre o WhatsApp direto no clique (evita bloqueio de pop-up) e depois registra o envio
+    window.open(`https://wa.me/?text=${encodeURIComponent(purchaseText())}`, '_blank');
+    await api('POST', '/api/purchases/send', {});
+    S.purchases = await api('GET', '/api/purchases');
+    toast('Pedido enviado');
+    render();
+  },
+
+  taskView: (el) => {
+    S.sub.taskView = el.dataset.key;
+    render();
+  },
+
+  // Nova tarefa já com o funcionário (ou o setor) do grupo escolhido
+  newTaskFor: (el) => {
+    const pre = { assignedUserId: el.dataset.user || '', sector: el.dataset.sector || '' };
+    openModal('Nova tarefa', taskForm(null, pre), async (fd) => {
+      await api('POST', '/api/admin/tasks', taskBody(fd));
+      await loadTab();
+      render();
+    });
+  },
+
+  newTask: () => {
+    openModal('Nova tarefa', taskForm(null), async (fd) => {
+      await api('POST', '/api/admin/tasks', taskBody(fd));
+      await loadTab();
+    });
+  },
+  editTask: (el) => {
+    const t = S.taskList.find((x) => x.id === el.dataset.id);
+    openModal('Editar tarefa', taskForm(t), async (fd) => {
+      await api('PUT', `/api/admin/tasks/${t.id}`, { ...taskBody(fd), active: fd.has('active') });
+      await loadTab();
+    });
+  },
+
+  // Revisão da solicitação: o funcionário confere o que marcou e confirma. Só então vai ao supervisor.
+  reviewRequest: async () => {
+    const { drafts } = await api('GET', '/api/requests/draft');
+    if (!drafts.length) return toast('Nada marcado para confirmar. Marque "Comprar" no checklist primeiro.', 'error');
+    const body = `
+      <p class="muted">Confira a lista. Para tirar algum item, desmarque-o no checklist. Ao confirmar, a lista vai para o supervisor.</p>
+      <div class="card list">
+        ${drafts.map((d) => `<div class="log"><b>${esc(d.name)}</b> <span class="tag">${esc(sectorLabel(d.sector))}</span>
+          <div class="min">${esc(d.qty || 'sem quantidade')}${d.note ? ` · ${esc(d.note)}` : ''}</div>
+          <div class="when">checklist de ${fmtDate(d.date)}</div></div>`).join('')}
+      </div>`;
+    openModal(
+      `Confirmar solicitação (${drafts.length})`,
+      body,
+      async () => {
+        await api('POST', '/api/requests/confirm', {});
+        await loadTab();
+      },
+      'Confirmar solicitação'
+    );
+  },
+
+  deleteItem: async (el) => {
+    if (!confirm('Excluir este item? O histórico de compras dele também será apagado. Não dá para desfazer. (Se preferir, desmarque "Ativo" para só tirar do checklist.)')) return;
+    await api('DELETE', `/api/admin/items/${el.dataset.id}`);
+    closeModal();
+    toast('Item excluído');
+    S.items = await api('GET', '/api/admin/items');
+    render();
+  },
+
+  deleteTask: async (el) => {
+    if (!confirm('Excluir esta tarefa? Todo o histórico dela (feitos, não realizados e remarcações) será apagado. Não dá para desfazer.')) return;
+    await api('DELETE', `/api/admin/tasks/${el.dataset.id}`);
+    closeModal();
+    toast('Tarefa excluída');
+    await loadTab();
+    render();
+  },
+
+  enableNotify: async () => {
+    if (!('Notification' in window)) return toast('Este navegador não suporta avisos', 'error');
+    await Notification.requestPermission();
+    render();
+  },
+});
+
+// Campo de nome só aparece quando a pessoa escolhe "Nova tarefa" no menu
+document.addEventListener('change', (e) => {
+  if (e.target.name !== 'typeTitle') return;
+  const wrap = document.getElementById('newTitleWrap');
+  if (wrap) wrap.style.display = e.target.value === '__nova__' ? '' : 'none';
+});
+
+document.addEventListener('submit', async (e) => {
+  if (e.target.id === 'taskReportForm') {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    S.taskRange = { from: fd.get('from'), to: fd.get('to'), filter: fd.get('filter') || 'todas' };
+    try {
+      S.taskReport = await api('GET', `/api/reports/tarefas?from=${S.taskRange.from}&to=${S.taskRange.to}&filter=${S.taskRange.filter}`);
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+    return;
+  }
+  if (e.target.id !== 'reportForm') return;
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  S.reportRange = { from: fd.get('from'), to: fd.get('to') };
+  try {
+    await loadTab();
+    render();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+// ---------- tela de entrada: lista de empresas ----------
+// A empresa da loja vem selecionada por padrão: a última usada neste aparelho ou,
+// sem registro, a primeira da lista. "Administrador da plataforma" nunca é o padrão
+// quando existe empresa cadastrada — ele fica só como opção no fim da lista.
+function savedCompany() {
+  try {
+    return localStorage.getItem('cl_company') || '';
+  } catch {
+    return '';
+  }
+}
+
+function companyField() {
+  const list = S.loginCompanies || [];
+  const saved = savedCompany();
+  const chosen = list.some((c) => c.slug === saved) ? saved : list[0]?.slug || '';
+  const opts = list
+    .map((c) => `<option value="${esc(c.slug)}" ${c.slug === chosen ? 'selected' : ''}>${esc(c.name)}</option>`)
+    .join('');
+  return `
+    <label>Empresa
+      <select name="company">
+        ${opts}
+        <option value="" ${list.length ? '' : 'selected'}>Administrador da plataforma</option>
+      </select>
+    </label>`;
+}
+
+async function loadLoginCompanies() {
+  // Se a lista falhar ao carregar (servidor acordando, deploy em andamento), tenta
+  // de novo em vez de deixar a tela só com "Administrador da plataforma".
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      const data = await api('GET', '/api/companies');
+      S.loginCompanies = data.companies;
+      S.version = data.version;
+      S.passwordRecovery = data.passwordRecovery === true;
+      return;
+    } catch {
+      if (attempt < 4) await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+    }
+  }
+  S.loginCompanies = [];
+}
+
+// ---------- retorno das compras para o setor que pediu ----------
+function feedbackText(f) {
+  const lines = [`Retorno das compras (últimos ${f.days} dias)`, ''];
+  lines.push('*Comprados*');
+  for (const x of f.bought) lines.push(`- ${x.name}${x.qty ? ` (${x.qty})` : ''} · comprado ${fmtDate(x.boughtAt?.slice(0, 10) || x.date)}`);
+  if (!f.bought.length) lines.push('- nada ainda');
+  lines.push('', '*Pendentes*');
+  for (const x of f.pending) lines.push(`- ${x.name}${x.qty ? ` (${x.qty})` : ''} · pedido em ${fmtDate(x.date)}`);
+  if (!f.pending.length) lines.push('- nenhum');
+  return lines.join('\n');
+}
+
+function feedbackBlock() {
+  const f = S.feedback;
+  if (!f || (!f.bought.length && !f.pending.length)) return '';
+  const row = (x, tag) => `
+    <div class="row">
+      <div>
+        <div class="name">${esc(x.name)} <span class="${tag.cls}">${tag.label}</span></div>
+        <div class="min">${esc(x.qty || '')}${x.note ? ` · ${esc(x.note)}` : ''}</div>
+        <div class="when">${x.boughtAt
+          ? `comprado em ${fmtDateTime(x.boughtAt)} por ${esc(x.boughtBy || '—')}`
+          : `pedido em ${fmtDate(x.date)} · ainda não comprado`}</div>
+      </div>
+    </div>`;
+  return `
+  <section class="group">
+    <div class="row-between">
+      <h3>Retorno das compras <span>últimos ${f.days} dias</span></h3>
+      <button class="btn small" data-act="shareFeedback">📤 WhatsApp</button>
+    </div>
+    <p class="muted">O que já foi comprado e o que ficou pendente. Itens pendentes podem ser pedidos de novo no checklist.</p>
+    ${f.bought.length ? `<h3>Comprados <span>${f.bought.length}</span></h3>${f.bought.map((x) => row(x, { cls: 'tag green', label: 'comprado' })).join('')}` : ''}
+    ${f.pending.length ? `<h3 class="danger-title">Pendentes <span>${f.pending.length}</span></h3>${f.pending.map((x) => row(x, { cls: 'tag orange', label: 'pendente' })).join('')}` : ''}
+  </section>`;
+}
+
+Object.assign(ACT, {
+  shareFeedback: () => {
+    if (!S.feedback) return;
+    window.open(`https://wa.me/?text=${encodeURIComponent(feedbackText(S.feedback))}`, '_blank');
+  },
+});
+
+// ================= fichas técnicas =================
+const ING_STATUS = {
+  tem: { label: '✓ tem', cls: 'tag green' },
+  comprar: { label: '🛒 comprar', cls: 'tag orange' },
+  enviado: { label: 'pedido enviado', cls: 'tag' },
+  comprado: { label: 'comprado ✔', cls: 'tag green' },
+};
+
+Object.assign(ACTION_LABELS, {
+  ficha_criada: 'Criou ficha técnica',
+  ficha_editada: 'Editou ficha técnica',
+  ficha_excluida: 'Excluiu ficha técnica',
+  ficha_produzir: 'Mandou produzir (ficha técnica)',
+  ficha_guiado: 'Abasteceu ficha (guiado)',
+  embalagem_custo: 'Informou custo de embalagem',
+  embalagem_teto: 'Definiu teto semanal de embalagem',
+  embalagem_contagem: 'Contou embalagem (contagem física)',
+  producao_montada: 'Montou a produção planejada',
+  producao_excluida: 'Excluiu a produção planejada',
+  producao_acoes: 'Gerou tarefas/compras das faltas da produção',
+});
+
+function fichaSeg() {
+  const opts = [['fichas', 'Fichas técnicas'], ['guiado', 'Abastecer fichas'], ['painel', 'Resultado e preços'], ['producao', 'Produção de amanhã']];
+  return `<div class="seg">${opts.map(([k, l]) =>
+    `<button class="${S.fichaView === k ? 'on' : ''}" data-act="fichaView" data-key="${k}">${l}</button>`).join('')}</div>`;
+}
+
+// Resultado e preços por canal, lado a lado: preço de venda, custo, CMV atual,
+// preço ideal na meta e margem — WhatsApp (direto) x iFood (líquido do desconto).
+// Compra nova de insumo recalcula tudo na hora; estimativa de mercado fica laranja;
+// ficha sem custo confiável mostra — e o que falta, sem número inventado.
+function cmvComparativo(p) {
+  const w = p.canais && p.canais.whatsapp;
+  const i = p.canais && p.canais.ifood;
+  if (!w && !i) return '';
+  const est = (v) => (p.temEstimativa ? `<span class="estimativa">${v}</span>` : v);
+  const pct = (v) => (v == null ? '—' : v.toFixed(1).replace('.', ',') + '%');
+  const val = (v) => (v == null ? '—' : money(v));
+  const cmvCel = (c) => {
+    if (!c || c.cmvPct == null) return '—';
+    const cls = c.situacao === 'bom' ? 'green' : c.situacao === 'atenção' ? 'orange' : c.situacao === 'alto' ? 'red' : '';
+    return `<span class="tag ${cls}${p.temEstimativa ? ' estimativa' : ''}">${pct(c.cmvPct)}</span>`;
+  };
+  const difCel = (c) => {
+    if (!c || c.diferencaParaIdeal == null) return '—';
+    return c.diferencaParaIdeal >= 0
+      ? `<span class="min">folga ${money(c.diferencaParaIdeal)}</span>`
+      : `<span class="min">falta subir ${money(-c.diferencaParaIdeal)}</span>`;
+  };
+  const linha = (rotulo, fw, fi) =>
+    `<div class="cmv-rotulo">${rotulo}</div><div>${fw(w)}</div><div>${fi(i)}</div>`;
+  const meta = String(p.cmvTarget || 30).replace('.', ',');
+  return `<div class="cmv-table">
+    <div class="cmv-head">Resultado por pote</div><div class="cmv-head">WhatsApp</div>
+    <div class="cmv-head">iFood${i && !i.descontoConfirmado ? ' <span class="tag orange">hipótese</span>' : ''}</div>
+    ${linha('Preço de venda', (c) => (c && c.preco ? money(c.preco) : '—'), (c) => (c && c.preco ? money(c.preco) : '—'))}
+    ${linha('Receita líquida', (c) => val(c && c.receitaLiquida), (c) => (c && c.receitaLiquida != null ? `${money(c.receitaLiquida)}<br><span class="min">−${String(c.descontoPct).replace('.', ',')}%${c.descontoConfirmado ? '' : ' (hipótese)'}</span>` : '—'))}
+    ${linha('Custo da ficha', (c) => (c && c.custo != null ? est(money(c.custo)) : '—'), (c) => (c && c.custo != null ? est(money(c.custo)) : '—'))}
+    ${linha(`CMV atual (meta ${meta}%)`, cmvCel, cmvCel)}
+    ${linha(`Preço ideal (CMV ${meta}%)`, (c) => (c && c.precoIdeal != null ? `<span class="cmv-ideal">${est(money(c.precoIdeal))}</span><br>${difCel(c)}` : '—'),
+      (c) => (c && c.precoIdeal != null ? `<span class="cmv-ideal">${est(money(c.precoIdeal))}</span><br>${difCel(c)}` : '—'))}
+    ${linha('Margem por pote', (c) => (c && c.margem != null ? `${est(money(c.margem))}<br><span class="min">${est(pct(c.margemPct))}</span>` : '—'),
+      (c) => (c && c.margem != null ? `${est(money(c.margem))}<br><span class="min">${est(pct(c.margemPct))}</span>` : '—'))}
+  </div>`;
+}
+
+function viewPainelCmv() {
+  const d = S.fichas;
+  if (!d) return '<p class="muted pad">Carregando painel…</p>';
+  if (!hasPerm('precos')) return '<div class="card pad center">Resultado e preços só para quem tem a permissão de preços.</div>';
+  const cfg = d.painelCmv || { ifoodDescontoPct: 23, ifoodDescontoConfirmado: false };
+  return `
+  <div class="row-between pad-top"><h2>Resultado e preços</h2></div>
+  <p class="muted">Resultado de cada produto lado a lado: custo da ficha, preço de venda no WhatsApp e no iFood, CMV atual e preço ideal na meta de CMV. Tudo que é comprado altera o custo do insumo e recalcula o CMV e o preço ideal de todas as fichas que usam ele, na hora. No iFood, a conta usa a receita líquida depois do desconto total.</p>
+  <div class="card pad">
+    <div class="name">Desconto total do iFood: ${String(cfg.ifoodDescontoPct).replace('.', ',')}%
+      ${cfg.ifoodDescontoConfirmado ? '<span class="tag green">confirmado</span>' : '<span class="tag orange">⚠ hipótese — ainda não confirmado</span>'}</div>
+    <div class="min">Comissão + pagamento + imposto + promoção/cupom, somados. ${cfg.ifoodDescontoConfirmado ? '' : 'Enquanto for hipótese, o CMV do canal iFood é estimativa.'}</div>
+    <div class="ing-row" style="margin-top:8px">
+      <input id="ifoodDesconto" type="number" min="0" max="90" step="any" inputmode="decimal" value="${cfg.ifoodDescontoPct}" aria-label="Desconto total do iFood em %">
+      <label class="min" style="align-self:center"><input id="ifoodConfirmado" type="checkbox" ${cfg.ifoodDescontoConfirmado ? 'checked' : ''}> valor real confirmado</label>
+      <button class="btn primary small" data-act="saveIfoodDesconto">Salvar</button>
+    </div>
+  </div>
+  ${d.products.length ? d.products.map((p) => `
+    <div class="card pad">
+      <div class="name">${esc(p.name)} ${p.completa ? '<span class="tag green">✓ completa</span>' : `<span class="tag orange">⚠ incompleta · ${p.faltas.length} falta(s)</span>`}${p.temEstimativa ? ' <span class="tag estimativa">custo com estimativa de mercado</span>' : ''}</div>
+      <div class="min">custo da receita ${p.economics ? (p.temEstimativa ? `<span class="estimativa">${money(p.economics.total)}</span>` : money(p.economics.total)) : '—'}${p.economics && !p.economics.custoCompleto ? ' (parcial conhecido)' : ''} · embalagem por pote ${p.economics && p.economics.custoEmbalagemPorPorcao != null ? money(p.economics.custoEmbalagemPorPorcao) : 'sem custo'} · custo por pote ${p.economics && p.economics.costPerPortion != null ? (p.temEstimativa ? `<span class="estimativa">${money(p.economics.costPerPortion)}</span>` : money(p.economics.costPerPortion)) : '—'} · meta CMV ${p.cmvTarget}%</div>
+      ${['whatsapp', 'ifood'].map((canal) => {
+        const c = p.canais && p.canais[canal];
+        return c && c.cmvPct != null && c.cmvPct > (p.cmvTarget || 30)
+          ? `<div class="min"><span class="tag red">⚠ CMV ${canal === 'ifood' ? 'iFood' : 'WhatsApp'} ${String(c.cmvPct).replace('.', ',')}% acima da meta de ${p.cmvTarget || 30}%</span></div>` : '';
+      }).join('')}
+      ${p.completa ? '' : `<div class="min">Sem margem inventada — falta: ${p.faltas.map(esc).join(' · ')}</div>`}
+      ${p.temEstimativa ? `<div class="min">⚠ CMV/margem com preço médio de mercado (estimativa) em: ${p.ingredientesEstimados.map(esc).join(', ')}. A compra real substitui automaticamente.</div>` : ''}
+      ${cmvComparativo(p)}
+      <button class="btn small" data-act="openFicha" data-id="${p.id}">Abrir ficha</button>
+    </div>`).join('')
+    : '<div class="card pad center">Nenhuma ficha cadastrada ainda.</div>'}
+  `;
+}
+
+function viewGuiado() {
+  if (!hasPerm('precos')) return '<div class="card pad center">Abastecer ficha guiado só para quem tem a permissão de preços.</div>';
+  const d = S.guiado;
+  if (!d) return '<p class="muted pad">Carregando as fichas…</p>';
+  const r = d.resumo;
+  return `
+  <div class="row-between pad-top"><h2>Abastecer fichas</h2></div>
+  <p class="muted">As primeiras fichas cadastradas da empresa. Preencha quantidade de cada ingrediente, rendimento, porção e preço WhatsApp; o custo das embalagens entra logo abaixo. Sem número inventado: o que falta fica marcado, e CMV acima da meta de 30% vira alerta aqui e em Resultado e preços.</p>
+  <div class="card pad">
+    <div class="name">${r.principaisCompletos} de ${d.principais.length} ficha(s) completa(s)${r.alertasCmv ? ` · <span class="tag red">⚠ ${r.alertasCmv} alerta(s) de CMV acima da meta</span>` : ''}</div>
+    <div class="min">Embalagens usadas nas fichas: ${r.embalagensTotal} · sem custo: ${r.embalagensSemCusto}. Custo de embalagem vem da compra registrada em unidades ou do valor informado abaixo; compra real depois substitui.</div>
+  </div>
+  ${d.principais.length ? '' : '<div class="card pad center">Nenhuma ficha cadastrada ainda. Cadastre os produtos em Fichas técnicas.</div>'}
+  ${d.principais.map((x) => {
+    const f = x.ficha;
+    if (!f) return `<div class="card pad"><div class="name">${esc(x.rotulo)} <span class="tag red">ficha não encontrada</span></div><div class="min">Cadastre fichas em Fichas técnicas para abastecer aqui.</div></div>`;
+    return `
+    <div class="card pad">
+      <div class="name">${esc(x.rotulo)} — ${esc(f.name)} ${f.completa ? '<span class="tag green">✓ completa</span>' : `<span class="tag orange">⚠ ${f.faltas.length} falta(s)</span>`}</div>
+      ${(f.alertasCmv || []).map((a) => `<div class="min"><span class="tag red">⚠ ${esc(a.texto)}</span></div>`).join('')}
+      <div class="min">${f.yieldQty ? `rende ${f.yieldQty} ${esc(f.yieldUnit)}` : 'sem rendimento'}${f.portionQty ? ` · porção ${f.portionQty} ${esc(f.portionUnit)}` : ' · sem porção'} · WhatsApp ${f.salePrice ? money(f.salePrice) : 'a confirmar'} · iFood ${f.salePriceIfood ? money(f.salePriceIfood) : 'a confirmar'}${f.economics && f.economics.costPerPortion != null ? ` · custo por pote ${money(f.economics.costPerPortion)}` : ''}</div>
+      ${f.completa ? '' : `<div class="min">Falta: ${f.faltas.map(esc).join(' · ')}</div>`}
+      <button class="btn primary small" data-act="guiadoOpen" data-id="${f.id}">Abastecer ${esc(x.rotulo)}</button>
+    </div>`;
+  }).join('')}
+  <section class="group">
+    <h3>Custo das embalagens (${d.embalagens.length})</h3>
+    <p class="muted">Informe o custo por unidade de cada embalagem (pote, tampa, sacola, talher/hashi). Deixe vazio o que ainda não souber: fica marcado sem custo, sem inventar. Registrando a compra em unidades, o custo real entra sozinho e substitui este valor.</p>
+    ${d.embalagens.map((e) => `
+    <div class="row">
+      <div>
+        <div class="name">${esc(e.nome)} ${e.semCusto ? '<span class="tag red">sem custo</span>' : e.custoEstimado ? '<span class="tag estimativa">estimativa</span>' : '<span class="tag green">com custo</span>'}</div>
+        <div class="min">estoque ${fmtQty(e.estoque)} ${esc(e.unidade)}${e.custoOrigem ? ` · origem: ${esc(e.custoOrigem)}` : ''}</div>
+      </div>
+      <div class="btns">
+        <input class="emb-custo" type="number" min="0" step="any" inputmode="decimal" data-item="${e.itemId}"
+          value="${e.custoReal > 0 ? e.custoReal : ''}" placeholder="R$/un" aria-label="Custo por unidade de ${esc(e.nome)}">
+      </div>
+    </div>`).join('')}
+    <button class="btn primary" data-act="embalagensSalvar">Salvar custos das embalagens</button>
+  </section>`;
+}
+
+function viewFichas() {
+  if (S.fichaView === 'producao') return fichaSeg() + viewProducao();
+  if (S.fichaView === 'painel') return fichaSeg() + viewPainelCmv();
+  if (S.fichaView === 'guiado') return fichaSeg() + viewGuiado();
+  const d = S.fichas;
+  if (!d) return '<p class="muted pad">Carregando fichas…</p>';
+  const manager = hasPerm('precos');
+  const r = d.resumo;
+  return `
+  ${fichaSeg()}
+  <div class="row-between pad-top">
+    <h2>Fichas técnicas</h2>
+    ${manager ? '<button class="btn primary small" data-act="newFicha">+ Nova</button>' : ''}
+  </div>
+  <p class="muted">O custo de cada ingrediente vem da última compra registrada: comprou, a ficha recalcula custo, CMV, preço ideal e margem sozinha. Na aba Resultado e preços, ao lado, o resultado de todos os produtos. Toque em um produto para ver o que falta abastecer.</p>
+  ${manager && r ? `<div class="card pad">
+    <div class="name">${r.fichasCompletas} de ${r.fichas} ficha(s) completa(s)${r.fichasIncompletas ? ` · <span class="tag orange">${r.fichasIncompletas} incompleta(s)</span>` : ' · <span class="tag green">tudo abastecido</span>'}</div>
+    <div class="min">Itens do catálogo com custo: ${r.itensComCusto} de ${r.itensTotal}${r.itensComCustoEstimado ? ` (${r.itensComCustoEstimado} por preço de mercado, estimativa)` : ''}. Ingrediente sem custo = sem compra e sem preço de mercado.</div>
+  </div>` : ''}
+  ${d.products.length
+    ? d.products.map((p) => {
+        const e = p.economics;
+        const est = (v) => (p.temEstimativa ? `<span class="estimativa">${v}</span>` : v);
+        const econ = manager && e ? ` · custo ${est(money(e.total))}${e.costPerPortion != null ? ` · pote ${est(money(e.costPerPortion))}` : ''}${e.cmvNow != null ? ` · CMV ${est(e.cmvNow.toFixed(1).replace('.', ',') + '%')}` : ''}${e.marginNow != null ? ` · margem ${est(money(e.marginNow))}` : ''}${p.canais && p.canais.whatsapp && p.canais.whatsapp.precoIdeal != null ? ` · ideal WhatsApp ${est(money(p.canais.whatsapp.precoIdeal))}` : ''}${p.canais && p.canais.ifood && p.canais.ifood.precoIdeal != null ? ` · ideal iFood ${est(money(p.canais.ifood.precoIdeal))}` : ''}` : '';
+        const selo = manager
+          ? (p.completa ? '<span class="tag green">✓ completa</span>' : `<span class="tag orange">⚠ incompleta · ${p.faltas.length} falta(s)</span>`)
+          : ((p.faltas || []).length ? `<span class="tag orange">⚠ ${p.faltas.length} falta(s)</span>` : '');
+        return `
+      <div class="row" data-act="openFicha" data-id="${p.id}">
+        <div>
+          <div class="name">${esc(p.name)} ${selo}</div>
+          <div class="min">${p.ingredients.length} ingrediente(s)${p.yieldText ? ` · rende ${esc(p.yieldText)}` : ''}${econ}</div>
+        </div>
+      </div>`;
+      }).join('')
+    : '<div class="card pad center">Nenhuma ficha cadastrada ainda.</div>'}
+  `;
+}
+
+// Produção planejada: montar os pratos do dia, ver a lista total de ingredientes
+// cruzada com o estoque e gerar tarefas/compras das faltas.
+const NEED_STATUS = {
+  tem: { label: '✓ tem', cls: 'tag green' },
+  falta: { label: '✕ falta', cls: 'tag red' },
+  abaixo_minimo: { label: '⚠ abaixo do mínimo', cls: 'tag orange' },
+  sem_quantidade: { label: '? conferir ficha', cls: 'tag orange' },
+};
+
+function viewProducao() {
+  const d = S.producao;
+  if (!d) return '<p class="muted pad">Carregando produção…</p>';
+  const manager = d.podeEditar;
+  const planned = new Map((d.plan?.items || []).map((i) => [i.productId, i.quantity]));
+  const dateLabel = d.date === shiftDate(todayISO(), 1) ? 'amanhã' : fmtDate(d.date);
+  const form = manager ? `
+    <div class="card pad">
+      <label>Data da produção
+        <input type="date" id="prodDate" value="${esc(d.date)}">
+      </label>
+      <p class="muted">Quantidade de cada prato (vezes a receita da ficha). Deixe vazio o que não vai produzir.</p>
+      ${d.products.length ? d.products.map((p) => `
+        <div class="row">
+          <div><div class="name">${esc(p.name)}</div>${p.yieldText ? `<div class="min">rende ${esc(p.yieldText)}</div>` : ''}</div>
+          <div class="btns"><input class="prod-qty" type="number" min="0" step="any" inputmode="decimal"
+            data-product="${p.id}" value="${planned.get(p.id) || ''}" placeholder="qtd" aria-label="Quantidade de ${esc(p.name)}"></div>
+        </div>`).join('')
+        : '<p class="muted">Nenhuma ficha cadastrada ainda. Cadastre as fichas primeiro.</p>'}
+      <div class="btns">
+        <button class="btn primary" data-act="saveProducao">Salvar produção</button>
+        ${d.plan ? '<button class="btn danger" data-act="deleteProducao">Excluir</button>' : ''}
+      </div>
+    </div>` : `
+    <div class="card pad">
+      <label>Data da produção
+        <input type="date" id="prodDate" value="${esc(d.date)}">
+      </label>
+    </div>`;
+
+  if (!d.plan) {
+    return `
+    <div class="row-between pad-top"><h2>Produção de ${dateLabel}</h2></div>
+    ${form}
+    <div class="card pad center">Nenhuma produção montada para ${fmtDate(d.date)} ainda.${manager ? ' Informe as quantidades acima e toque em Salvar.' : ''}</div>`;
+  }
+
+  const needs = d.needs.map((n) => {
+    const st = NEED_STATUS[n.status];
+    const detail = n.status === 'sem_quantidade'
+      ? `ficha sem quantidade · estoque ${fmtQty(n.stock)} ${esc(n.unit)}`
+      : `precisa ${fmtQty(n.need)} · estoque ${fmtQty(n.stock)}${n.missing > 0 ? ` · <b>falta ${fmtQty(n.missing)} ${esc(n.unit)}</b>` : ''}${n.stockMin > 0 ? ` · mínimo ${fmtQty(n.stockMin)}` : ''}${n.needCost != null ? ` · custo ${money(n.needCost)}` : ''}`;
+    return `
+      <div class="row ${n.status === 'falta' ? 'stock-low' : ''}">
+        <div>
+          <div class="name">${esc(n.name)} <span class="${st.cls}">${st.label}</span></div>
+          <div class="min">${detail} · ${esc(sectorLabel(n.sector))}</div>
+        </div>
+      </div>`;
+  }).join('');
+
+  const actions = manager ? `
+    <div class="card pad">
+      <h3>Providenciar as faltas</h3>
+      <p class="muted">Escolha quem recebe a tarefa (sem escolher ninguém, vai para o setor Produção Cozinha). Cada ação só é gerada uma vez por produção.</p>
+      <div class="prod-users">
+        ${(d.users || []).map((u) => `
+          <label class="prod-user"><input type="checkbox" class="prod-resp" value="${u.id}"> ${esc(u.name)}</label>`).join('')}
+      </div>
+      <div class="btns">
+        <button class="btn primary" data-act="prodAcoes" data-kind="tarefas" ${d.plan.tasksGeneratedAt ? 'disabled' : ''}>
+          ${d.plan.tasksGeneratedAt ? '✓ Tarefas já geradas' : 'Gerar tarefas'}</button>
+        <button class="btn" data-act="prodAcoes" data-kind="compras" ${d.plan.purchasesGeneratedAt ? 'disabled' : ''}>
+          ${d.plan.purchasesGeneratedAt ? '✓ Compras já geradas' : 'Gerar compras das faltas'}</button>
+      </div>
+    </div>` : '';
+
+  return `
+  <div class="row-between pad-top"><h2>Produção de ${dateLabel}</h2></div>
+  ${form}
+  <p class="muted">${d.plan.items.map((i) => `${fmtQty(i.quantity)}× ${esc(i.name)}`).join(' · ')}</p>
+  <p class="muted">Lista total de ingredientes × estoque:
+    <b>${d.summary.faltas} falta(m)</b> · ${d.summary.abaixoMinimo} abaixo do mínimo ·
+    ${d.summary.semQuantidade} para conferir · ${d.summary.tem} ok</p>
+  ${needs || '<div class="card pad center">Sem ingredientes nas fichas desta produção.</div>'}
+  ${actions}`;
+}
+
+const unitOptions = (sel) =>
+  (S.fichas.units || []).map((u) => `<option value="${esc(u)}" ${u === sel ? 'selected' : ''}>${esc(u)}</option>`).join('');
+
+function ingLabel(i) {
+  return `${i.name}${hasPerm('precos') ? ` (R$ ${Number(i.cost || 0).toFixed(2).replace('.', ',')}/${i.unit || 'un'})` : ` (${i.unit || 'un'})`}`;
+}
+
+function ingOptions(filter) {
+  const q = normText(filter || '');
+  return groupBy(S.fichas.items, (i) => i.sector)
+    .map(([sector, list]) => {
+      const rows = list.filter((i) => !q || normText(i.name).includes(q));
+      if (!rows.length) return '';
+      return `<div class="ing-group">${esc(sectorLabel(sector))}</div>` + rows
+        .map((i) => `<button type="button" class="ing-option" data-ing-id="${esc(i.id)}" data-ing-label="${esc(ingLabel(i))}">${esc(ingLabel(i))}</button>`)
+        .join('');
+    })
+    .join('') || '<div class="ing-empty">Nenhum item encontrado</div>';
+}
+
+function ingRow(itemId, qtyNum, qtyUnit, perPortion) {
+  const selected = (S.fichas.items || []).find((i) => i.id === itemId);
+  return `
+    <div class="ing-row ing-item-row">
+      <div class="ing-picker">
+        <input class="ing-search" type="search" autocomplete="off" value="${selected ? esc(ingLabel(selected)) : ''}" placeholder="Buscar ingrediente…" aria-label="Buscar ingrediente">
+        <input type="hidden" name="ingItem" value="${esc(itemId || '')}">
+        <div class="ing-list" hidden>${ingOptions('')}</div>
+      </div>
+      <input name="ingQtyNum" type="number" min="0" step="any" inputmode="decimal" value="${qtyNum || ''}" placeholder="qtd" aria-label="Quantidade">
+      <select name="ingQtyUnit" aria-label="Unidade">${unitOptions(qtyUnit || 'g')}</select>
+      <select name="ingKind" aria-label="Receita ou embalagem por porção">
+        <option value="receita" ${perPortion ? '' : 'selected'}>receita</option>
+        <option value="embalagem" ${perPortion ? 'selected' : ''}>embalagem/porção</option>
+      </select>
+    </div>`;
+}
+
+// Lista de ingredientes com pesquisa: tamanho fixo, fonte menor, sempre do mesmo jeito
+document.addEventListener('change', async (e) => {
+  if (e.target.id !== 'prodDate') return;
+  S.prodDate = e.target.value;
+  await loadTab();
+  render();
+});
+document.addEventListener('focusin', (e) => {
+  if (!e.target.classList?.contains('ing-search')) return;
+  const list = e.target.closest('.ing-picker')?.querySelector('.ing-list');
+  if (list) { list.innerHTML = ingOptions(''); list.hidden = false; }
+});
+document.addEventListener('input', (e) => {
+  if (!e.target.classList?.contains('ing-search')) return;
+  const picker = e.target.closest('.ing-picker');
+  const list = picker?.querySelector('.ing-list');
+  const hidden = picker?.querySelector('input[name="ingItem"]');
+  if (hidden) hidden.value = '';
+  if (list) { list.innerHTML = ingOptions(e.target.value); list.hidden = false; }
+});
+document.addEventListener('click', (e) => {
+  const option = e.target.closest?.('.ing-option');
+  if (option) {
+    const picker = option.closest('.ing-picker');
+    picker.querySelector('.ing-search').value = option.dataset.ingLabel;
+    picker.querySelector('input[name="ingItem"]').value = option.dataset.ingId;
+    picker.querySelector('.ing-list').hidden = true;
+    return;
+  }
+  if (!e.target.closest?.('.ing-picker')) {
+    document.querySelectorAll('.ing-list').forEach((list) => { list.hidden = true; });
+  }
+});
+
+function fichaForm(f) {
+  const v = f || { name: '', yieldText: '', notes: '', ingredients: [], yieldQty: '', yieldUnit: 'litro', portionQty: '', portionUnit: 'ml', cmvTarget: 30, salePrice: '', salePriceIfood: '' };
+  const rows = v.ingredients.length
+    ? v.ingredients.map((x) => ingRow(x.itemId, x.qtyNum, x.qtyUnit, x.perPortion)).join('')
+    : ingRow('', '', 'g');
+  return `
+    <label>Nome do produto
+      <input name="name" required maxlength="120" value="${esc(v.name)}" placeholder="ex.: Caldo de galinha">
+    </label>
+    <fieldset>
+      <legend>Rendimento e porção (para calcular o preço de cada pote)</legend>
+      <div class="ing-row">
+        <input name="yieldQty" type="number" min="0" step="any" inputmode="decimal" value="${v.yieldQty || ''}" placeholder="rende (ex.: 10)">
+        <select name="yieldUnit">${unitOptions(v.yieldUnit || 'litro')}</select>
+      </div>
+      <div class="ing-row">
+        <input name="portionQty" type="number" min="0" step="any" inputmode="decimal" value="${v.portionQty || ''}" placeholder="porção (ex.: 500)">
+        <select name="portionUnit">${unitOptions(v.portionUnit || 'ml')}</select>
+      </div>
+    </fieldset>
+    <div class="ing-row">
+      <label>CMV alvo (%)<input name="cmvTarget" type="number" min="1" max="100" step="any" inputmode="decimal" value="${v.cmvTarget || 30}"></label>
+      <label>Preço WhatsApp (R$)<input name="salePrice" type="number" min="0" step="0.01" inputmode="decimal" value="${v.salePrice || ''}"></label>
+      <label>Preço iFood (R$)<input name="salePriceIfood" type="number" min="0" step="0.01" inputmode="decimal" value="${v.salePriceIfood || ''}"></label>
+    </div>
+    <label>Observações (opcional)
+      <input name="notes" maxlength="500" value="${esc(v.notes)}">
+    </label>
+    <fieldset>
+      <legend>Ingredientes e embalagem (embalagem/porção = pote, tampa, sacola, talher de cada pote)</legend>
+      <div id="ingList">${rows}</div>
+      <button type="button" class="btn small" data-act="addIng">+ Ingrediente</button>
+    </fieldset>
+    ${f ? `<button type="button" class="btn danger block" data-act="deleteFicha" data-id="${f.id}">🗑 Excluir ficha</button>` : ''}
+  `;
+}
+
+function fichaBody(fd) {
+  const ids = fd.getAll('ingItem');
+  const nums = fd.getAll('ingQtyNum');
+  const units = fd.getAll('ingQtyUnit');
+  const kinds = fd.getAll('ingKind');
+  return {
+    name: fd.get('name'),
+    notes: fd.get('notes') || '',
+    yieldQty: Number(fd.get('yieldQty') || 0),
+    yieldUnit: fd.get('yieldUnit') || '',
+    portionQty: Number(fd.get('portionQty') || 0),
+    portionUnit: fd.get('portionUnit') || '',
+    cmvTarget: Number(fd.get('cmvTarget') || 30),
+    salePrice: Number(fd.get('salePrice') || 0),
+    salePriceIfood: Number(fd.get('salePriceIfood') || 0),
+    ingredients: ids.map((itemId, i) => ({ itemId, qtyNum: Number(nums[i] || 0), qtyUnit: units[i] || '', perPortion: kinds[i] === 'embalagem' })).filter((x) => x.itemId),
+  };
+}
+
+// Dentro da ficha: custo atual, preço de venda, CMV e preço ideal lado a lado
+// (WhatsApp x iFood), recalculado a cada compra de insumo.
+function economicsPanel(p) {
+  const e = p.economics;
+  if (!e) return ''; // sem preços (funcionário): não mostra o painel de custo
+  const r = (v) => (v == null ? '—' : money(v));
+  const est = (v) => (p.temEstimativa ? `<span class="estimativa">${v}</span>` : v);
+  return `
+  <div class="econ">
+    <div class="econ-row"><span>Custo total da receita${e.custoCompleto ? '' : ' (parcial conhecido)'}${p.temEstimativa ? ' <span class="tag estimativa">com estimativa</span>' : ''}</span><b>${est(r(e.total))}</b></div>
+    <div class="econ-row"><span>Embalagem por pote (pote, tampa, sacola, talher)</span><b>${e.custoEmbalagemPorPorcao != null ? est(r(e.custoEmbalagemPorPorcao)) : 'sem custo registrado'}</b></div>
+    <div class="econ-row"><span>Custo por pote (receita + embalagem)</span><b>${est(r(e.costPerPortion))}</b></div>
+    ${cmvComparativo(p)}
+    <p class="min">Preço ideal = preço de prateleira para o CMV bater a meta de ${String(e.cmvTarget).replace('.', ',')}%; no iFood já desconta o desconto total${p.canais && p.canais.ifood && !p.canais.ifood.descontoConfirmado ? ' (hipótese, ainda não confirmado no repasse)' : ''}. Compra nova de qualquer ingrediente recalcula custo, CMV e preço ideal na hora.</p>
+    ${e.custoCompleto ? '' : '<p class="min">⚠ Sem CMV nem preço ideal ainda: falta abastecer a ficha (veja acima). Nenhum número foi inventado.</p>'}
+  </div>`;
+}
+
+function openFicha(id) {
+  const p = S.fichas.products.find((x) => x.id === id);
+  if (!p) return;
+  const manager = hasPerm('precos');
+  const list = p.ingredients.length
+    ? p.ingredients.map((x) => {
+        const st = x.status ? ING_STATUS[x.status] : null;
+        return `
+          <div class="row">
+            <div>
+              <div class="name">${esc(x.name)} ${st ? `<span class="${st.cls}">${st.label}</span>` : '<span class="tag">sem marcação hoje</span>'}${x.perPortion ? ' <span class="tag">embalagem/porção</span>' : ''}${x.semQuantidade ? ' <span class="tag orange">sem quantidade</span>' : ''}${x.semCusto ? ' <span class="tag red">sem custo</span>' : ''}${x.custoEstimado ? ' <span class="tag estimativa">preço de mercado (estimativa)</span>' : ''}</div>
+              <div class="min">${esc(x.quantity || 'quantidade não informada')}${x.cost != null ? ` · custo ${x.custoEstimado ? `<span class="estimativa">${money(x.cost)}</span>` : money(x.cost)}` : ''}${x.minimum ? ` · mínimo: ${esc(x.minimum)}` : ''} · ${esc(sectorLabel(x.sector))}</div>
+              ${manager ? `<div class="min${x.custoEstimado ? ' estimativa' : ''}">${x.itemCost > 0 ? `custo atual ${money(x.itemCost)}/${esc(x.itemUnit)}` : 'sem custo registrado'}${x.custoEstimado ? ` · estimativa: ${esc(x.mercadoFonte || 'preço de mercado')} — a compra real substitui` : x.ultimaCompra ? ` · última compra ${fmtDate(x.ultimaCompra.data)}${x.ultimaCompra.fornecedor ? ` · ${esc(x.ultimaCompra.fornecedor)}` : ''} · ${money(x.ultimaCompra.precoUnitario)}/${esc(x.ultimaCompra.unidade)}` : ' · nenhuma compra registrada'}${!x.custoEstimado && x.custoOrigem ? ` · origem: ${esc(x.custoOrigem)}` : ''}</div>` : ''}
+            </div>
+          </div>`;
+      }).join('')
+    : '<p class="muted">Sem ingredientes.</p>';
+  openModal(
+    p.name,
+    `
+    ${p.yieldQty ? `<p class="muted">Rende <b>${p.yieldQty} ${esc(p.yieldUnit)}</b>${p.portionQty ? ` · porção de <b>${p.portionQty} ${esc(p.portionUnit)}</b>` : ''}</p>` : ''}
+    ${p.notes ? `<p class="muted">${esc(p.notes)}</p>` : ''}
+    ${(p.faltas || []).length ? `<div class="card pad"><div class="name">⚠ Falta abastecer</div>${p.faltas.map((f) => `<div class="min">• ${esc(f)}</div>`).join('')}</div>` : (manager ? '<p><span class="tag green">✓ ficha completa</span></p>' : '')}
+    ${economicsPanel(p)}
+    <p class="muted">Situação dos ingredientes hoje (pelo checklist):</p>
+    ${list}
+    ${manager
+      ? `<div class="btns">
+           <button type="button" class="btn primary block" data-act="produceFicha" data-id="${p.id}">📣 Mandar a produção fazer</button>
+           <button type="button" class="btn block" data-act="editFicha" data-id="${p.id}">✏️ Editar ficha</button>
+         </div>`
+      : ''}
+    `,
+    async () => {},
+    'Fechar'
+  );
+}
+
+Object.assign(VIEWS, { fichas: viewFichas });
+
+Object.assign(ACT, {
+  openFicha: (el) => openFicha(el.dataset.id),
+
+  guiadoOpen: (el) => {
+    const x = (S.guiado?.principais || []).find((g) => g.ficha && g.ficha.id === el.dataset.id);
+    const p = x?.ficha || (S.fichas?.products || []).find((y) => y.id === el.dataset.id);
+    if (!p) return;
+    const f = {
+      id: p.id, name: p.name, yieldText: p.yieldText, notes: p.notes,
+      yieldQty: p.yieldQty, yieldUnit: p.yieldUnit,
+      portionQty: p.portionQty, portionUnit: p.portionUnit,
+      cmvTarget: p.cmvTarget, salePrice: p.salePrice, salePriceIfood: p.salePriceIfood,
+      ingredients: p.ingredients.map((i) => ({ itemId: i.itemId, qtyNum: i.qtyNum, qtyUnit: i.qtyUnit, perPortion: i.perPortion })),
+    };
+    openModal(`Abastecer — ${x ? x.rotulo : p.name}`, `
+      <p class="muted">Preencha quantidade de cada ingrediente, rendimento da receita, porção e preço WhatsApp. O que ficar vazio continua marcado como falta, sem número inventado.</p>
+      ${(p.faltas || []).length ? `<div class="card pad"><div class="name">⚠ Falta abastecer</div>${p.faltas.map((falta) => `<div class="min">• ${esc(falta)}</div>`).join('')}</div>` : ''}
+      ${fichaForm(f)}`, async (fd) => {
+      const body = fichaBody(fd);
+      const r = await api('PUT', `/api/admin/fichas/${f.id}/guiado`, body);
+      S.guiado = r.guiado;
+      await loadTab('fichas');
+    }, 'Salvar abastecimento');
+  },
+
+  embTetoSalvar: async () => {
+    const valor = document.getElementById('embTeto')?.value;
+    if (valor === '' || valor == null) { toast('Informe o teto semanal ou toque em Remover teto', 'error'); return; }
+    const r = await api('PUT', '/api/admin/embalagem/teto', { tetoSemanal: valor });
+    S.embalagem = r.embalagem;
+    toast('Teto semanal salvo');
+    render();
+  },
+  embTetoRemover: async () => {
+    if (!confirm('Remover o teto semanal de embalagem? A trava de compra deixa de valer.')) return;
+    const r = await api('PUT', '/api/admin/embalagem/teto', { tetoSemanal: null });
+    S.embalagem = r.embalagem;
+    toast('Teto removido');
+    render();
+  },
+  embContagemSalvar: async () => {
+    const contagens = [...document.querySelectorAll('.emb-contagem')]
+      .filter((i) => i.value !== '')
+      .map((i) => ({ itemId: i.dataset.item, quantidadeFisica: i.value }));
+    if (!contagens.length) { toast('Informe a quantidade contada de pelo menos um item', 'error'); return; }
+    const ajustarEstoque = !!document.getElementById('embAjustar')?.checked;
+    await api('POST', '/api/embalagem/contagem', { data: S.embalagemDate, contagens, ajustarEstoque });
+    toast('Contagem física salva');
+    await loadTab('items');
+    render();
+  },
+  embalagensSalvar: async () => {
+    const inputs = [...document.querySelectorAll('.emb-custo')].filter((i) => i.value !== '');
+    if (!inputs.length) { toast('Informe o custo de pelo menos uma embalagem', 'error'); return; }
+    for (const input of inputs) {
+      await api('PUT', `/api/admin/fichas/embalagens/${input.dataset.item}/custo`, { custo: input.value });
+    }
+    toast('Custos das embalagens salvos');
+    await loadTab('fichas');
+    render();
+  },
+
+  saveIfoodDesconto: async () => {
+    const pct = Number(document.getElementById('ifoodDesconto').value);
+    const confirmado = document.getElementById('ifoodConfirmado').checked;
+    await api('PUT', '/api/admin/fichas/config', { ifoodDescontoPct: pct, confirmado });
+    await loadTab('fichas');
+    render();
+  },
+  fichaView: async (el) => {
+    S.fichaView = el.dataset.key;
+    await loadTab();
+    render();
+  },
+
+  saveProducao: async () => {
+    const date = document.querySelector('#prodDate')?.value || S.prodDate;
+    const items = [...document.querySelectorAll('.prod-qty')]
+      .map((input) => ({ productId: input.dataset.product, quantity: Number(input.value || 0) }))
+      .filter((i) => i.quantity > 0);
+    if (!items.length) { toast('Informe a quantidade de pelo menos um prato', 'error'); return; }
+    await api('PUT', '/api/producao', { date, items });
+    S.prodDate = date;
+    toast('Produção salva');
+    await loadTab();
+    render();
+  },
+
+  deleteProducao: async () => {
+    if (!S.producao?.plan) return;
+    if (!confirm('Excluir a produção deste dia? As tarefas e compras já geradas não são apagadas.')) return;
+    await api('DELETE', `/api/producao/${S.producao.plan.id}`);
+    toast('Produção excluída');
+    await loadTab();
+    render();
+  },
+
+  prodAcoes: async (el) => {
+    const plan = S.producao?.plan;
+    if (!plan) return;
+    const responsaveis = [...document.querySelectorAll('.prod-resp:checked')].map((c) => c.value);
+    const body = el.dataset.kind === 'compras'
+      ? { tarefas: false, compras: true }
+      : { tarefas: true, compras: false, responsaveis };
+    const r = await api('POST', `/api/producao/${plan.id}/acoes`, body);
+    toast(r.tarefasCriadas ? `${r.tarefasCriadas} tarefa(s) criada(s)` :
+      r.comprasCriadas ? `${r.comprasCriadas} compra(s) lançada(s)` : 'Já tinha sido gerado');
+    await loadTab();
+    render();
+  },
+
+  newFicha: () => {
+    openModal('Nova ficha técnica', fichaForm(null), async (fd) => {
+      await api('POST', '/api/admin/fichas', fichaBody(fd));
+      await loadTab();
+    });
+  },
+
+  editFicha: (el) => {
+    const p = S.fichas.products.find((x) => x.id === el.dataset.id);
+    const f = {
+      id: p.id,
+      name: p.name,
+      yieldText: p.yieldText,
+      notes: p.notes,
+      yieldQty: p.yieldQty,
+      yieldUnit: p.yieldUnit,
+      portionQty: p.portionQty,
+      portionUnit: p.portionUnit,
+      cmvTarget: p.cmvTarget,
+      salePrice: p.salePrice,
+      salePriceIfood: p.salePriceIfood,
+      ingredients: p.ingredients.map((x) => ({ itemId: x.itemId, qtyNum: x.qtyNum, qtyUnit: x.qtyUnit, perPortion: x.perPortion })),
+    };
+    openModal('Editar ficha técnica', fichaForm(f), async (fd) => {
+      await api('PUT', `/api/admin/fichas/${f.id}`, fichaBody(fd));
+      await loadTab();
+    });
+  },
+
+  addIng: () => {
+    document.querySelector('#ingList')?.insertAdjacentHTML('beforeend', ingRow('', '', 'g'));
+  },
+
+  produceFicha: async (el) => {
+    const p = S.fichas.products.find((x) => x.id === el.dataset.id);
+    if (!confirm(`Mandar a produção fazer "${p.name}"? Vai aparecer como tarefa de hoje para o setor Produção Cozinha.`)) return;
+    await api('POST', `/api/fichas/${p.id}/produzir`, { urgent: false });
+    closeModal();
+    toast('Tarefa enviada para a produção');
+    await loadTab();
+    render();
+  },
+
+  deleteFicha: async (el) => {
+    if (!confirm('Excluir esta ficha técnica? Não dá para desfazer. As tarefas já criadas não são apagadas.')) return;
+    await api('DELETE', `/api/admin/fichas/${el.dataset.id}`);
+    closeModal();
+    toast('Ficha excluída');
+    await loadTab();
+    render();
+  },
+});
+
+// ================= presença (somente administrador; uso interno) =================
+Object.assign(ACTION_LABELS, {
+  presenca_marcada: 'Marcou presença',
+  presenca_limpa: 'Limpou marcação de presença',
+  freelancer_criado: 'Cadastrou freelancer',
+  freelancer_editado: 'Editou freelancer',
+  freelancer_desativado: 'Desativou freelancer',
+});
+
+function fmtQty(v) { const n = Number(v || 0); return Number.isInteger(n) ? String(n) : n.toFixed(3).replace(/0+$/, '').replace(/\.$/, '').replace('.', ','); }
+const money = (v) => `R$ ${Number(v || 0).toFixed(2).replace('.', ',')}`;
+
+function presSeg() {
+  const opts = [
+    ['dia', 'Dia'],
+    ['freelas', 'Freelancers'],
+    ['relatorio', 'Relatório'],
+  ];
+  return `<div class="seg">${opts
+    .map(([k, l]) => `<button class="${S.presencaView === k ? 'on' : ''}" data-act="presView" data-key="${k}">${l}</button>`)
+    .join('')}</div>`;
+}
+
+function presStatusBtns(type, id, status) {
+  const b = (st, label, cls) =>
+    `<button class="btn small ${cls} ${status === st ? 'on' : ''}" data-act="presMark" data-type="${type}" data-id="${id}" data-status="${st}">${label}</button>`;
+  return `<div class="btns">${b('presente', '✓ Presente', 'ok')}${b('ausente', '✕ Ausente', '')}${b('falta', '⚠ Faltou', 'buy')}</div>`;
+}
+
+// Motivo da falta (ex.: não avisou, avisou em cima da hora). Salva ao sair do campo.
+function presFaltaNote(type, id, status, note) {
+  if (status !== 'falta') return '';
+  return `<div class="extra"><input id="pnote-${type}-${id}" value="${esc(note || '')}" placeholder="Motivo da falta (ex.: não avisou)" aria-label="Motivo da falta"></div>`;
+}
+
+const PRES_STATUS_TEXT = { presente: 'presente', ausente: 'ausente', falta: 'faltou' };
+
+// Turno pelo horário de entrada: antes das 12:00 é manhã, a partir daí é tarde
+const TURNO_ORDER = ['Turno da manhã', 'Turno da tarde', 'Sem horário cadastrado'];
+function turnoOf(p) {
+  const tin = p.timeIn || p.shiftIn || '';
+  if (!tin) return 'Sem horário cadastrado';
+  return Number(tin.slice(0, 2)) < 12 ? 'Turno da manhã' : 'Turno da tarde';
+}
+
+function presHorarioLine(p) {
+  const i = p.timeIn || p.shiftIn || '';
+  const o = p.timeOut || p.shiftOut || '';
+  return i || o ? `🕒 Entrada ${i || '—'} · Saída ${o || '—'}` : '🕒 sem horário cadastrado';
+}
+
+// Horário do dia (já vem preenchido com o horário do cadastro; pode ser ajustado)
+function presTimeInputs(type, id, p) {
+  return `
+  <div class="extra">
+    <input type="time" id="tin-${type}-${id}" value="${esc(p.timeIn || p.shiftIn || '')}" aria-label="Entrada" data-pres-time="${type}|${id}">
+    <input type="time" id="tout-${type}-${id}" value="${esc(p.timeOut || p.shiftOut || '')}" aria-label="Saída" data-pres-time="${type}|${id}">
+  </div>`;
+}
+
+function presFuncRow(e) {
+  return `
+  <article class="item ${e.status === 'presente' ? 'st-tem' : e.status === 'falta' ? 'st-urgent' : ''}">
+    <div class="name">${esc(e.name)}</div>
+    <div class="min">${presHorarioLine(e)}</div>
+    <div class="min">${PRES_STATUS_TEXT[e.status] || 'sem marcação'}${e.note && e.status !== 'falta' ? ` · ${esc(e.note)}` : ''}</div>
+    ${presStatusBtns('funcionario', e.id, e.status)}
+    ${e.status === 'presente' ? presTimeInputs('funcionario', e.id, e) : ''}
+    ${presFaltaNote('funcionario', e.id, e.status, e.note)}
+  </article>`;
+}
+
+function presFreeRow(f) {
+  const amount = f.amount ?? f.defaultAmount;
+  return `
+  <article class="item ${f.status === 'presente' ? 'st-tem' : ''}">
+    <div class="name">${esc(f.name)} ${f.status === 'presente' ? `<span class="tag green">${money(f.amount)}</span>` : ''}</div>
+    <div class="min">${f.phone ? `📱 ${esc(f.phone)}` : ''}${f.address ? ` · 📍 ${esc(f.address)}` : ''}</div>
+    <div class="min">${presHorarioLine(f)}</div>
+    ${presStatusBtns('freelancer', f.id, f.status)}
+    ${presFaltaNote('freelancer', f.id, f.status, f.note)}
+    ${f.status === 'presente' ? `
+      ${presTimeInputs('freelancer', f.id, f)}
+      <div class="extra">
+        <input id="amt-${f.id}" type="number" min="0" step="0.01" inputmode="decimal" value="${amount ?? ''}" aria-label="Valor do dia" data-pres-save="${f.id}">
+        <input id="note-${f.id}" value="${esc(f.note || '')}" placeholder="ex.: feriado, domingo, bônus" aria-label="Observação" data-pres-save="${f.id}">
+      </div>` : ''}
+  </article>`;
+}
+
+function viewPresenca() {
+  if (S.presencaView === 'relatorio') return `${presSeg()}${viewPresRelatorio()}`;
+  if (S.presencaView === 'freelas') return `${presSeg()}${viewFreelas()}`;
+  const d = S.presenca;
+  if (!d) return `${presSeg()}<p class="muted pad">Carregando…</p>`;
+  const isToday = d.date === todayISO();
+  const presentesF = d.freelancers.filter((f) => f.status === 'presente');
+  const totalDia = presentesF.reduce((s, f) => s + (f.amount || 0), 0);
+  return `
+  <div class="pad-top">
+    <h2>Presença</h2>
+    <p class="muted">Uso interno do administrador. Este registro não é ponto eletrônico.</p>
+  </div>
+  ${presSeg()}
+  <div class="datebar">
+    <button class="btn icon" data-act="presDay" data-delta="-1" aria-label="Dia anterior">‹</button>
+    <input type="date" id="presDate" value="${esc(d.date)}">
+    <button class="btn icon" data-act="presDay" data-delta="1" aria-label="Próximo dia">›</button>
+    ${isToday ? '' : '<button class="btn small" data-act="presToday">Hoje</button>'}
+  </div>
+  <p class="muted">Freelancers presentes: <b>${presentesF.length}</b> · total do dia: <b>${money(totalDia)}</b></p>
+  <div class="btns"><button class="btn small" data-act="presPrint" data-kind="dia">🖨️ Imprimir este dia (A4)</button></div>
+  ${presTurnos(d)}`;
+}
+
+// Lista do dia separada por turno (funcionários e freelancers juntos)
+function presTurnos(d) {
+  const all = [
+    ...d.employees.map((p) => ({ kind: 'funcionario', p })),
+    ...d.freelancers.map((p) => ({ kind: 'freelancer', p })),
+  ];
+  if (!all.length) return '<p class="muted">Nenhum funcionário nem freelancer cadastrado. Cadastre em "Freelancers" ou na aba Usuários.</p>';
+  return TURNO_ORDER.map((t) => {
+    const list = all.filter((x) => turnoOf(x.p) === t);
+    if (!list.length) return '';
+    const presentes = list.filter((x) => x.p.status === 'presente').length;
+    return `
+    <section class="group">
+      <h3>${t} <span>${presentes}/${list.length}</span></h3>
+      ${list.map((x) => (x.kind === 'funcionario' ? presFuncRow(x.p) : presFreeRow(x.p))).join('')}
+    </section>`;
+  }).join('');
+}
+
+// Dados de uma marcação de presença; inclui o horário do dia se estiver na tela
+function presBody(type, id, status) {
+  const d = S.presenca;
+  const body = { date: d.date, personType: type, personId: id, status };
+  const tin = document.getElementById(`tin-${type}-${id}`);
+  const tout = document.getElementById(`tout-${type}-${id}`);
+  if (tin) body.timeIn = tin.value;
+  if (tout) body.timeOut = tout.value;
+  if (status === 'falta') {
+    const motivo = document.getElementById(`pnote-${type}-${id}`);
+    body.note = motivo ? motivo.value : '';
+  }
+  if (type === 'freelancer' && status === 'presente') {
+    const amt = document.getElementById(`amt-${id}`);
+    const note = document.getElementById(`note-${id}`);
+    const row = d.freelancers.find((x) => x.id === id);
+    body.amount = amt ? amt.value : row ? row.defaultAmount : 0;
+    body.note = note ? note.value : '';
+  }
+  return body;
+}
+
+function viewFreelas() {
+  const list = S.freelancersAdmin;
+  if (!list) return '<p class="muted pad">Carregando…</p>';
+  return `
+  <div class="row-between pad-top">
+    <h2>Freelancers</h2>
+    <button class="btn primary small" data-act="newFreela">+ Novo</button>
+  </div>
+  <p class="muted">Cadastre nome, celular e endereço. O valor do dia é ajustado na aba Dia (feriado, domingo, bônus).</p>
+  ${list.length ? list.map((f) => `
+    <div class="row ${f.active ? '' : 'off'}" data-act="editFreela" data-id="${f.id}">
+      <div style="min-width:0">
+        <div class="name">${esc(f.name)} ${f.active ? '' : '<span class="tag red">inativo</span>'}</div>
+        <div class="min">${f.phone ? `📱 ${esc(f.phone)}` : 'sem celular'} · valor padrão ${money(f.defaultAmount)}</div>
+        ${f.address ? `<div class="min">📍 ${esc(f.address)}</div>` : ''}
+        ${f.notes ? `<div class="min">${esc(f.notes)}</div>` : ''}
+      </div>
+    </div>`).join('') : '<div class="card pad center">Nenhum freelancer cadastrado.</div>'}
+  `;
+}
+
+// Horário de trabalho (entrada e saída) de cada pessoa; aparece na presença e na impressão
+function shiftFields(v) {
+  return `
+    <fieldset>
+      <legend>Horário de trabalho (opcional)</legend>
+      <div class="ing-row">
+        <label>Entrada <input name="shiftIn" type="time" value="${esc(v.shiftIn || '')}"></label>
+        <label>Saída <input name="shiftOut" type="time" value="${esc(v.shiftOut || '')}"></label>
+      </div>
+      <p class="muted">Ex.: manhã 07:00 às 15:00; tarde 16:00 às 23:00.</p>
+    </fieldset>`;
+}
+
+function freelaForm(f) {
+  const v = f || { name: '', phone: '', address: '', defaultAmount: 0, notes: '', active: true };
+  return `
+    <label>Nome <input name="name" required maxlength="100" value="${esc(v.name)}"></label>
+    <label>Celular com WhatsApp <input name="phone" type="tel" inputmode="tel" maxlength="20" value="${esc(v.phone)}" placeholder="DDD + número"></label>
+    <label>Endereço <input name="address" maxlength="200" value="${esc(v.address)}"></label>
+    ${shiftFields(v)}
+    <label>Valor padrão por dia (R$) <input name="defaultAmount" type="number" min="0" step="0.01" inputmode="decimal" value="${v.defaultAmount}"></label>
+    <label>Observações (opcional) <input name="notes" maxlength="300" value="${esc(v.notes)}" placeholder="ex.: bom na cozinha"></label>
+    ${photoFieldset(v.hasPhoto, 'freelancer', f ? f.id : '')}
+    ${f ? `<label class="chk"><input type="checkbox" name="active" ${v.active ? 'checked' : ''}> Ativo</label>` : ''}
+  `;
+}
+
+// Foto do cadastro: só com autorização da pessoa; uso interno (visível só ao administrador)
+function photoFieldset(hasPhoto, type, id) {
+  return `
+  <fieldset>
+    <legend>Foto do cadastro (opcional)</legend>
+    <p class="muted">Tire ou escolha a foto só se a pessoa autorizar. Visível apenas para o administrador.</p>
+    <div id="photoBox" class="photo-box"><span class="min">${hasPhoto ? 'Já existe uma foto guardada.' : 'Sem foto.'}</span></div>
+    <div class="btns">
+      <button type="button" class="btn small" data-act="pickPhoto" data-mode="camera">📷 Tirar foto</button>
+      <button type="button" class="btn small" data-act="pickPhoto" data-mode="gallery">🖼️ Galeria</button>
+      ${hasPhoto && id ? `<button type="button" class="btn small" data-act="viewPhoto" data-type="${type}" data-id="${id}">👁 Ver foto</button>` : ''}
+      <button type="button" class="btn small danger" data-act="removePhoto">Remover foto</button>
+    </div>
+    <label class="chk"><input type="checkbox" name="photoConsent"> A pessoa autorizou guardar esta foto no cadastro, para uso interno da empresa</label>
+    <input type="hidden" name="photoAction" id="photoAction" value="keep">
+    <input type="hidden" name="photo" id="photoData" value="">
+  </fieldset>`;
+}
+
+// Reduz a imagem no celular (JPEG, lado maior de 640 px) antes de enviar
+function resizeImage(file, max = 640) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      const s = Math.min(1, max / Math.max(img.width, img.height));
+      const c = document.createElement('canvas');
+      c.width = Math.round(img.width * s);
+      c.height = Math.round(img.height * s);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      resolve(c.toDataURL('image/jpeg', 0.7));
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('Não foi possível abrir essa imagem'));
+    };
+    img.src = url;
+  });
+}
+
+function photoPart(fd) {
+  const act = fd.get('photoAction') || 'keep';
+  return {
+    photo: act === 'keep' ? undefined : act === 'remove' ? '' : fd.get('photo'),
+    photoConsent: fd.has('photoConsent'),
+  };
+}
+
+function viewPresRelatorio() {
+  const r = S.presencaReport;
+  const range = S.presencaRange;
+  const form = `
+  <form id="presReportForm" class="card pad form pad-top">
+    <h2>Relatório de presença</h2>
+    <label>De <input name="from" type="date" required value="${esc(range.from)}"></label>
+    <label>Até <input name="to" type="date" required value="${esc(range.to)}"></label>
+    <button class="btn primary block" type="submit">Gerar relatório</button>
+  </form>`;
+  if (!r) return `${form}<p class="muted pad">Escolha o período e gere o relatório.</p>`;
+  const totalGeral = r.freelancers.reduce((s, f) => s + f.total, 0);
+  const byDay = presDayGroups(r);
+  return `${form}
+  <div class="btns"><button class="btn" data-act="presPrint" data-kind="periodo">🖨️ Imprimir relatório (A4)</button></div>
+  <section class="group">
+    <h3>Por dia: quem veio <span>${byDay.length} dia(s)</span></h3>
+    ${byDay.length ? byDay.map((g) => `
+      <div class="card pad" style="margin:8px 0">
+        <div class="name">${fmtDate(g.date)} <span class="tag">${g.people.length} pessoa(s)</span></div>
+        ${g.people.map((p) => `<div class="when">${esc(p.name)} · ${p.tipo}${p.valor != null ? ` · ${money(p.valor)}` : ''}${p.obs ? ` · ${esc(p.obs)}` : ''}</div>`).join('')}
+      </div>`).join('') : '<p class="muted">Nenhuma presença no período.</p>'}
+  </section>
+  <section class="group">
+    <h3>Faltas <span>${(r.absences || []).length}</span></h3>
+    ${(r.absences || []).length ? (r.absences || []).map((a) => `
+      <div class="card pad" style="margin:8px 0">
+        <div class="name">${fmtDate(a.date)} · ${esc(a.name)} <span class="tag orange">faltou</span></div>
+        ${a.note ? `<div class="when">${esc(a.note)}</div>` : ''}
+      </div>`).join('') : '<p class="muted">Nenhuma falta no período.</p>'}
+  </section>
+  <section class="group">
+    <h3>Freelancers <span>${money(totalGeral)}</span></h3>
+    ${r.freelancers.length ? r.freelancers.map((f) => `
+      <div class="card pad" style="margin:8px 0">
+        <div class="name">${esc(f.name)} <span class="tag green">${money(f.total)}</span></div>
+        <div class="min">${f.days} dia(s)${f.phone ? ` · 📱 ${esc(f.phone)}` : ''}</div>
+        ${f.entries.map((e) => `<div class="when">${fmtDate(e.date)} · ${money(e.amount)}${e.note ? ` · ${esc(e.note)}` : ''}</div>`).join('')}
+      </div>`).join('') : '<p class="muted">Nenhum freelancer presente no período.</p>'}
+  </section>
+  <section class="group">
+    <h3>Funcionários <span>${r.employees.length}</span></h3>
+    ${r.employees.length ? r.employees.map((e) => `
+      <div class="card pad" style="margin:8px 0">
+        <div class="name">${esc(e.name)} <span class="tag">${e.days} dia(s)</span></div>
+        <div class="when">${e.dates.map((d) => fmtDate(d)).join(' · ')}</div>
+      </div>`).join('') : '<p class="muted">Nenhuma presença marcada no período.</p>'}
+  </section>`;
+}
+
+Object.assign(VIEWS, { presenca: viewPresenca });
+
+Object.assign(ACT, {
+  pickPhoto: (el) => {
+    const inp = document.createElement('input');
+    inp.type = 'file';
+    inp.accept = 'image/*';
+    if (el.dataset.mode === 'camera') inp.setAttribute('capture', 'environment');
+    inp.addEventListener('change', async () => {
+      const file = inp.files && inp.files[0];
+      if (!file) return;
+      try {
+        const dataUrl = await resizeImage(file);
+        document.getElementById('photoData').value = dataUrl;
+        document.getElementById('photoAction').value = 'set';
+        document.getElementById('photoBox').innerHTML =
+          `<img class="photo-preview" src="${dataUrl}" alt="Foto nova"><div class="min">Nova foto (será guardada ao salvar)</div>`;
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+    inp.click();
+  },
+
+  removePhoto: () => {
+    document.getElementById('photoAction').value = 'remove';
+    document.getElementById('photoData').value = '';
+    document.getElementById('photoBox').innerHTML = '<span class="min">A foto será removida ao salvar.</span>';
+  },
+
+  viewPhoto: async (el) => {
+    const { photo } = await api('GET', `/api/admin/fotos/${el.dataset.type}/${el.dataset.id}`);
+    document.getElementById('photoBox').innerHTML = photo
+      ? `<img class="photo-preview" src="${photo}" alt="Foto do cadastro">`
+      : '<span class="min">Sem foto.</span>';
+  },
+
+  presView: async (el) => {
+    S.presencaView = el.dataset.key;
+    if (S.presencaView === 'relatorio' && !S.presencaReport) await loadPresReport();
+    if (S.presencaView !== 'dia' && !S.freelancersAdmin) await loadTab();
+    render();
+  },
+
+  presDay: async (el) => {
+    S.presencaDate = shiftDate(S.presenca.date, Number(el.dataset.delta));
+    await loadTab();
+    render();
+  },
+
+  presToday: async () => {
+    S.presencaDate = todayISO();
+    await loadTab();
+    render();
+  },
+
+  presMark: async (el) => {
+    const { type, id, status } = el.dataset;
+    const d = S.presenca;
+    const row = type === 'funcionario' ? d.employees.find((x) => x.id === id) : d.freelancers.find((x) => x.id === id);
+    const next = row.status === status ? null : status;
+    await api('PUT', '/api/admin/presenca', presBody(type, id, next));
+    await loadTab();
+    render();
+  },
+
+  newFreela: () => {
+    openModal('Novo freelancer', freelaForm(null), async (fd) => {
+      await api('POST', '/api/admin/freelancers', freelaBody(fd));
+      await loadTab();
+    });
+  },
+
+  editFreela: (el) => {
+    const f = S.freelancersAdmin.find((x) => x.id === el.dataset.id);
+    openModal('Editar freelancer', freelaForm(f), async (fd) => {
+      await api('PUT', `/api/admin/freelancers/${f.id}`, { ...freelaBody(fd), active: fd.has('active') });
+      await loadTab();
+    });
+  },
+});
+
+function freelaBody(fd) {
+  return {
+    ...photoPart(fd),
+    name: fd.get('name'),
+    phone: fd.get('phone') || '',
+    address: fd.get('address') || '',
+    defaultAmount: Number(fd.get('defaultAmount') || 0),
+    notes: fd.get('notes') || '',
+    shiftIn: fd.get('shiftIn') || '',
+    shiftOut: fd.get('shiftOut') || '',
+  };
+}
+
+async function loadPresReport() {
+  const r = S.presencaRange;
+  S.presencaReport = await api('GET', `/api/admin/presenca/relatorio?from=${r.from}&to=${r.to}`);
+}
+
+// Data da presença e valores do freelancer salvos ao mudar um campo
+document.addEventListener('change', async (e) => {
+  const el = e.target;
+  try {
+    if (el.id === 'presDate') {
+      S.presencaDate = el.value || todayISO();
+      await loadTab();
+      render();
+    } else if (el.dataset.presSave) {
+      const id = el.dataset.presSave;
+      await api('PUT', '/api/admin/presenca', presBody('freelancer', id, 'presente'));
+      await loadTab();
+      render();
+    } else if (el.dataset.presTime) {
+      const [type, id] = el.dataset.presTime.split('|');
+      await api('PUT', '/api/admin/presenca', presBody(type, id, 'presente'));
+      await loadTab();
+      render();
+    }
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+document.addEventListener('submit', async (e) => {
+  if (e.target.id !== 'presReportForm') return;
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  S.presencaRange = { from: fd.get('from'), to: fd.get('to') };
+  try {
+    await loadPresReport();
+    render();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+// ================= presença: quem veio em cada dia =================
+function presDayGroups(r) {
+  const map = new Map();
+  const add = (date, item) => {
+    if (!map.has(date)) map.set(date, []);
+    map.get(date).push(item);
+  };
+  r.employees.forEach((e) => e.dates.forEach((d) => add(d, { name: e.name, tipo: 'Funcionário', valor: null, obs: '' })));
+  r.freelancers.forEach((f) => f.entries.forEach((x) => add(x.date, { name: f.name, tipo: 'Freelancer', valor: x.amount, obs: x.note })));
+  return [...map.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([date, people]) => ({ date, people: people.sort((a, b) => a.name.localeCompare(b.name)) }));
+}
+
+// ================= impressos (A4) e exportação para Excel (CSV) =================
+const PRINT_TEMPLATES = [
+  { key: 'presenca-dia', label: 'Presença do dia', kind: 'date', adminOnly: true },
+  { key: 'presenca-periodo', label: 'Presença e freelancers do período', kind: 'range', adminOnly: true },
+  { key: 'pedido', label: 'Pedido de compras (lista atual)', kind: 'none' },
+  { key: 'retorno', label: 'Retorno das compras', kind: 'days' },
+  { key: 'tarefas', label: 'Tarefas do dia', kind: 'date' },
+  { key: 'fichas', label: 'Fichas técnicas', kind: 'none' },
+  { key: 'vigilancia', label: 'Câmara fria: relatório para vigilância sanitária', kind: 'range' },
+  { key: 'manutencao', label: 'Manutenção dos equipamentos', kind: 'range' },
+];
+
+const csvNum = (v) => (v == null || v === '' ? '' : Number(v).toFixed(2).replace('.', ','));
+const SIT = { presente: 'Presente', ausente: 'Ausente', falta: 'Faltou' };
+
+function paperHeader(title, subtitle) {
+  return `
+  <header class="paper-head">
+    <div>
+      <h1>${esc(S.user.companyName || 'Empresa')}</h1>
+      <div class="paper-sub">${esc(title)}</div>
+    </div>
+    <div class="paper-sub right">${esc(subtitle)}<br>Emitido em ${new Date().toLocaleString('pt-BR')}</div>
+  </header>`;
+}
+
+function paperTable(headers, rows) {
+  if (!rows.length) return '<p class="paper-muted">Nada para mostrar.</p>';
+  return `<table>
+    <thead><tr>${headers.map((h) => `<th>${esc(h)}</th>`).join('')}</tr></thead>
+    <tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${c ?? ''}</td>`).join('')}</tr>`).join('')}</tbody>
+  </table>`;
+}
+
+const paperSign = (label) => `<div class="paper-sign">${esc(label)}: ______________________________________________</div>`;
+
+function csvText(rows) {
+  const cell = (v) => {
+    const s = String(v ?? '');
+    return /[;"\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  return '﻿' + rows.map((r) => r.map(cell).join(';')).join('\r\n');
+}
+
+// Gerador de PDF carregado sob demanda (só quando a pessoa pede um PDF)
+const PDF_SCRIPTS = [
+  'https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js',
+  'https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js',
+];
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = src;
+    s.onload = resolve;
+    s.onerror = () => reject(new Error('Não foi possível preparar o PDF. Verifique a internet e tente de novo.'));
+    document.head.appendChild(s);
+  });
+}
+
+// Monta o PDF A4 a partir da folha que está na tela (mesmo visual da impressão)
+async function reportPdfFile() {
+  if (!window.html2canvas) await loadScript(PDF_SCRIPTS[0]);
+  if (!window.jspdf) await loadScript(PDF_SCRIPTS[1]);
+  const area = document.getElementById('printArea');
+  if (!area || !S.impHtml) throw new Error('Gere a folha antes de criar o PDF');
+  const doc = new window.jspdf.jsPDF({ unit: 'mm', format: 'a4', orientation: 'portrait' });
+  await doc.html(area, {
+    x: 10,
+    y: 10,
+    width: 190,
+    windowWidth: 760,
+    autoPaging: 'text',
+    html2canvas: { scale: 0.3, useCORS: true },
+  });
+  const name = S.impFile.replace(/\.csv$/, '.pdf');
+  return new File([doc.output('blob')], name, { type: 'application/pdf' });
+}
+
+function downloadFile(file) {
+  const url = URL.createObjectURL(file);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = file.name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+// Baixa o PDF (computador) ou abre o menu de compartilhar do celular com o PDF (WhatsApp, e-mail etc.)
+async function shareReport() {
+  const title = S.impFile.replace(/\.csv$/, '').replace(/[-_]/g, ' ');
+  toast('Gerando o PDF…');
+  let file;
+  try {
+    file = await reportPdfFile();
+  } catch (err) {
+    return toast(err.message, 'error');
+  }
+  try {
+    if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
+      await navigator.share({ title, files: [file] });
+      return;
+    }
+  } catch (err) {
+    if (err && err.name === 'AbortError') return; // a pessoa cancelou
+  }
+  downloadFile(file);
+  toast('PDF baixado. Anexe o arquivo no WhatsApp ou imprima.');
+}
+
+async function downloadPdf() {
+  toast('Gerando o PDF…');
+  try {
+    downloadFile(await reportPdfFile());
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function downloadCsv(name, rows) {
+  const text = csvText(rows);
+  const url = URL.createObjectURL(new Blob([text], { type: 'text/csv;charset=utf-8' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+// Monta a folha (HTML) e as linhas do CSV a partir dos dados do sistema
+async function buildPrint(key) {
+  if (key === 'presenca-dia') {
+    const d = await api('GET', `/api/admin/presenca?date=${S.impDate}`);
+    // Só quem esteve presente entra na folha: ausentes e sem marcação não são impressos
+    const horario = (p) => `${p.timeIn || p.shiftIn || '—'} às ${p.timeOut || p.shiftOut || '—'}`;
+    const todos = [
+      ...d.employees.map((e) => ({ name: e.name, tipo: 'Funcionário', sit: e.status, valor: null, obs: e.note, hor: horario(e), turno: turnoOf(e) })),
+      ...d.freelancers.map((f) => ({ name: f.name, tipo: 'Freelancer', sit: f.status, valor: f.status === 'presente' ? f.amount : null, obs: f.note, hor: horario(f), turno: turnoOf(f) })),
+    ];
+    // Ordena por turno (manhã, tarde, sem horário) e depois por nome
+    const rows = todos
+      .filter((r) => r.sit === 'presente')
+      .sort((a, b) => TURNO_ORDER.indexOf(a.turno) - TURNO_ORDER.indexOf(b.turno) || a.name.localeCompare(b.name));
+    const total = d.freelancers.filter((f) => f.status === 'presente').reduce((s, f) => s + (f.amount || 0), 0);
+    const freelasPresentes = rows.filter((r) => r.tipo === 'Freelancer').length;
+    const html = `
+      ${paperHeader('Presença do dia', fmtDate(d.date))}
+      <p class="paper-sum">Presentes: <b>${rows.length}</b> (${rows.length - freelasPresentes} funcionário(s) e ${freelasPresentes} freelancer(s)) · Total pago a freelancers no dia: <b>${money(total)}</b></p>
+      <p class="paper-muted">Só são listadas as pessoas que estiveram presentes neste dia.</p>
+      ${paperTable(['Nome', 'Turno', 'Horário', 'Tipo', 'Valor', 'Observação'],
+        rows.map((r) => [esc(r.name), esc(r.turno), esc(r.hor), r.tipo, r.valor != null ? money(r.valor) : '', esc(r.obs || '')]))}
+      ${paperSign('Responsável pelo registro')}`;
+    const csv = [['Nome', 'Turno', 'Entrada e saída', 'Tipo', 'Valor (R$)', 'Observação'],
+      ...rows.map((r) => [r.name, r.turno, r.hor, r.tipo, csvNum(r.valor), r.obs || ''])];
+    // (CSV também só com os presentes)
+    return { html, csv, file: `presenca-${d.date}.csv` };
+  }
+
+  if (key === 'presenca-periodo') {
+    const { from, to } = S.impRange;
+    const r = await api('GET', `/api/admin/presenca/relatorio?from=${from}&to=${to}`);
+    const days = presDayGroups(r);
+    const totalGeral = r.freelancers.reduce((s, f) => s + f.total, 0);
+    const html = `
+      ${paperHeader('Presença do período', `${fmtDate(from)} a ${fmtDate(to)}`)}
+      <h2 class="paper-h2">Freelancers</h2>
+      ${paperTable(['Nome', 'Celular', 'Dias', 'Total'],
+        r.freelancers.map((f) => [esc(f.name), esc(f.phone || '—'), f.days, money(f.total)]))}
+      <p class="paper-sum">Total pago a freelancers no período: <b>${money(totalGeral)}</b></p>
+      <h2 class="paper-h2">Funcionários</h2>
+      ${paperTable(['Nome', 'Dias presentes'], r.employees.map((e) => [esc(e.name), e.days]))}
+      <h2 class="paper-h2">Quem veio em cada dia</h2>
+      ${paperTable(['Data', 'Pessoas presentes'],
+        days.map((g) => [fmtDate(g.date), g.people.map((p) => `${esc(p.name)}${p.valor != null ? ` (${money(p.valor)})` : ''}`).join(', ')]))}
+      ${paperSign('Conferido por')}`;
+    const csv = [['Data', 'Nome', 'Tipo', 'Valor (R$)', 'Observação'],
+      ...days.flatMap((g) => g.people.map((p) => [fmtDate(g.date), p.name, p.tipo, csvNum(p.valor), p.obs || ''])),
+    ];
+    return { html, csv, file: `presenca-${from}-a-${to}.csv` };
+  }
+
+  if (key === 'pedido') {
+    const { purchases } = await api('GET', '/api/purchases');
+    const groups = groupBy(purchases, (p) => p.sector);
+    const html = `
+      ${paperHeader('Pedido de compras', `${purchases.length} item(ns)`)}
+      ${groups.map(([sector, list]) => `
+        <h2 class="paper-h2">${esc(sectorLabel(sector))}</h2>
+        ${paperTable(['Item', 'Quantidade', 'Mínimo', 'Pedido por', 'Data'],
+          list.map((p) => [esc(p.name), esc(p.qty || '—'), esc(p.minimum || '—'), esc(p.requestedBy || '—'), fmtDate(p.date)]))}
+      `).join('') || '<p class="paper-muted">Nenhum pedido em aberto.</p>'}
+      ${paperSign('Recebido por')}`;
+    const csv = [['Setor', 'Item', 'Quantidade', 'Mínimo', 'Pedido por', 'Data'],
+      ...purchases.map((p) => [sectorLabel(p.sector), p.name, p.qty || '', p.minimum || '', p.requestedBy || '', fmtDate(p.date)])];
+    return { html, csv, file: `pedido-compras-${todayISO()}.csv` };
+  }
+
+  if (key === 'retorno') {
+    const f = await api('GET', `/api/requests/feedback?days=${S.impDays}`);
+    const html = `
+      ${paperHeader('Retorno das compras', `últimos ${f.days} dias`)}
+      <h2 class="paper-h2">Comprados</h2>
+      ${paperTable(['Item', 'Quantidade', 'Pedido em', 'Comprado em', 'Por'],
+        f.bought.map((x) => [esc(x.name), esc(x.qty || '—'), fmtDate(x.date), fmtDateTime(x.boughtAt), esc(x.boughtBy || '—')]))}
+      <h2 class="paper-h2">Pendentes</h2>
+      ${paperTable(['Item', 'Quantidade', 'Pedido em', 'Setor'],
+        f.pending.map((x) => [esc(x.name), esc(x.qty || '—'), fmtDate(x.date), esc(sectorLabel(x.sector))]))}`;
+    const csv = [['Situação', 'Item', 'Quantidade', 'Pedido em', 'Comprado em', 'Por'],
+      ...f.bought.map((x) => ['Comprado', x.name, x.qty || '', fmtDate(x.date), x.boughtAt || '', x.boughtBy || '']),
+      ...f.pending.map((x) => ['Pendente', x.name, x.qty || '', fmtDate(x.date), '', '']),
+    ];
+    return { html, csv, file: `retorno-compras-${todayISO()}.csv` };
+  }
+
+  if (key === 'tarefas') {
+    const b = await api('GET', `/api/tasks/board?date=${S.impDate}`);
+    const html = `
+      ${paperHeader('Tarefas do dia', fmtDate(b.date))}
+      ${paperTable(['Tarefa', 'Responsável', 'Situação', 'Feito por / hora', 'Observação'],
+        b.tasks.map((o) => [esc(o.title), esc(o.assignedName || sectorLabel(o.sector) || '—'),
+          (TASK_STATUS[o.status] || TASK_STATUS.pendente).label,
+          o.doneAt ? `${esc(o.doneBy || '')} · ${fmtDateTime(o.doneAt)}` : '—',
+          esc(o.note || '')]))}`;
+    const csv = [['Tarefa', 'Responsável', 'Situação', 'Feito por', 'Hora', 'Observação'],
+      ...b.tasks.map((o) => [o.title, o.assignedName || sectorLabel(o.sector) || '', (TASK_STATUS[o.status] || TASK_STATUS.pendente).label,
+        o.doneBy || '', o.doneAt ? fmtDateTime(o.doneAt) : '', o.note || ''])];
+    return { html, csv, file: `tarefas-${b.date}.csv` };
+  }
+
+  if (key === 'fichas') {
+    const { products } = await api('GET', '/api/fichas');
+    const html = `
+      ${paperHeader('Fichas técnicas', `${products.length} produto(s)`)}
+      ${products.map((p) => `
+        <h2 class="paper-h2">${esc(p.name)}${p.yieldText ? ` <span class="paper-muted">· rende ${esc(p.yieldText)}</span>` : ''}</h2>
+        ${paperTable(['Ingrediente', 'Quantidade', 'Setor'],
+          p.ingredients.map((x) => [esc(x.name), esc(x.quantity || '—'), esc(sectorLabel(x.sector))]))}
+        ${p.notes ? `<p class="paper-muted">${esc(p.notes)}</p>` : ''}
+      `).join('') || '<p class="paper-muted">Nenhuma ficha cadastrada.</p>'}`;
+    const csv = [['Produto', 'Rendimento', 'Ingrediente', 'Quantidade', 'Setor'],
+      ...products.flatMap((p) => p.ingredients.map((x) => [p.name, p.yieldText || '', x.name, x.quantity || '', sectorLabel(x.sector)]))];
+    return { html, csv, file: 'fichas-tecnicas.csv' };
+  }
+  if (key === 'vigilancia') {
+    const { from, to } = S.impRange;
+    const r = await api('GET', `/api/camara/relatorio?from=${from}&to=${to}`);
+    const situ = (t) => (t.outOfRange ? 'FORA DA FAIXA' : 'Dentro da faixa');
+    const html = `
+      ${paperHeader('Controle da câmara fria', `${fmtDate(from)} a ${fmtDate(to)} · faixa ${r.range.min} °C a ${r.range.max} °C`)}
+      <h2 class="paper-h2">Temperaturas registradas</h2>
+      ${paperTable(['Data', 'Período', 'Temperatura', 'Situação', 'Registrado por', 'Hora'],
+        r.temps.map((t) => [fmtDate(t.date), t.period === 'almoco' ? 'Almoço' : 'Noite', `${t.temp} °C`, situ(t), esc(t.by || '—'), fmtDateTime(t.at)]))}
+      <h2 class="paper-h2">Produção e lotes (potes)</h2>
+      ${paperTable(['Produto', 'Recipiente', 'Lote', 'Fabricação', 'Validade', 'Produzido', 'Atual', 'Situação'],
+        r.batches.map((b) => [esc(b.product), esc(b.container || '—'), esc(b.lot || '—'), fmtDate(b.producedDate), fmtDate(b.expiryDate),
+          b.qtyProduced, b.qtyCurrent, b.status === 'descartado' ? 'Descartado' : b.validity === 'vencido' ? 'Vencido' : b.status === 'esgotado' ? 'Esgotado' : 'Ativo']))}
+      ${paperSign('Responsável técnico')}`;
+    const csv = [['Data', 'Período', 'Temperatura (°C)', 'Situação', 'Registrado por', 'Hora'],
+      ...r.temps.map((t) => [t.date, t.period, csvNum(t.temp), t.outOfRange ? 'Fora da faixa' : 'Dentro', t.by || '', fmtDateTime(t.at)])];
+    return { html, csv, file: `camara-fria-${from}-a-${to}.csv` };
+  }
+  if (key === 'manutencao') {
+    const { from, to } = S.impRange;
+    const r = await api('GET', `/api/manutencao/relatorio?from=${from}&to=${to}`);
+    const stLabel = { vencida: 'Vencida', proxima: 'Próxima', ok: 'Em dia' };
+    const html = `
+      ${paperHeader('Manutenção dos equipamentos', `${fmtDate(from)} a ${fmtDate(to)}`)}
+      <h2 class="paper-h2">Situação atual</h2>
+      ${paperTable(['Equipamento', 'Manutenção', 'Intervalo', 'Última', 'Próxima', 'Situação'],
+        r.status.map((s) => [esc(s.equipment), esc(s.name), `${s.intervalMonths} mês(es)`, s.lastDone ? fmtDate(s.lastDone) : 'nunca', fmtDate(s.nextDue), stLabel[s.status]]))}
+      <h2 class="paper-h2">Manutenções realizadas no período</h2>
+      ${paperTable(['Data', 'Equipamento', 'Manutenção', 'Por', 'Observação'],
+        r.done.map((m) => [fmtDate(m.date), esc(m.equipment), esc(m.name), esc(m.by || '—'), esc(m.note || '')]))}
+      ${paperSign('Responsável pela manutenção')}`;
+    const csv = [['Data', 'Equipamento', 'Manutenção', 'Por', 'Observação'],
+      ...r.done.map((m) => [m.date, m.equipment, m.name, m.by || '', m.note || ''])];
+    return { html, csv, file: `manutencao-${from}-a-${to}.csv` };
+  }
+  throw new Error('Modelo desconhecido');
+}
+
+function viewImpressos() {
+  const isAdmin = S.user.role === 'admin';
+  const tpls = PRINT_TEMPLATES.filter((t) => !t.adminOnly || isAdmin);
+  const cur = tpls.find((t) => t.key === S.impTpl) || tpls[0];
+  return `
+  <div class="pad-top no-print">
+    <h2>Impressos</h2>
+    <p class="muted">Escolha o modelo, gere a folha e imprima em A4 ou exporte para o Excel (CSV).</p>
+  </div>
+  <div class="card pad no-print">
+    <div class="seg wrap">${tpls.map((t) => `<button class="${cur.key === t.key ? 'on' : ''}" data-act="impPick" data-tpl="${t.key}">${esc(t.label)}</button>`).join('')}</div>
+    ${cur.kind === 'date' ? `<label class="pad-top">Dia <input type="date" id="impDate" value="${S.impDate}"></label>` : ''}
+    ${cur.kind === 'days' ? `<label class="pad-top">Últimos dias <input type="number" id="impDays" min="1" max="60" value="${S.impDays}"></label>` : ''}
+    ${cur.kind === 'range' ? `
+      <form id="impRangeForm" class="form pad-top">
+        <label>De <input name="from" type="date" required value="${S.impRange.from}"></label>
+        <label>Até <input name="to" type="date" required value="${S.impRange.to}"></label>
+        <button class="btn" type="submit">Atualizar período</button>
+      </form>` : ''}
+    <div class="btns pad-top">
+      <button class="btn primary" data-act="impGen">Gerar folha</button>
+      ${S.impHtml ? '<button class="btn" data-act="impPrint">🖨️ Imprimir (A4)</button>' : ''}
+      ${S.impCsv ? '<button class="btn" data-act="impCsv">⬇️ Exportar CSV (Excel)</button>' : ''}
+      ${S.impHtml ? '<button class="btn primary" data-act="impPdf">📄 Gerar PDF</button>' : ''}
+      ${S.impHtml ? '<button class="btn ok" data-act="impShare">📤 Compartilhar PDF</button>' : ''}
+    </div>
+  </div>
+  <div id="printArea" class="paper">${S.impHtml || '<p class="paper-muted center">Escolha um modelo e toque em "Gerar folha".</p>'}</div>`;
+}
+
+Object.assign(VIEWS, { impressos: viewImpressos });
+
+async function generatePrint() {
+  try {
+    const out = await buildPrint(S.impTpl);
+    S.impHtml = `${out.html}`;
+    S.impCsv = out.csv;
+    S.impFile = out.file;
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+  render();
+}
+
+Object.assign(ACT, {
+  impPick: (el) => {
+    S.impTpl = el.dataset.tpl;
+    S.impHtml = null;
+    S.impCsv = null;
+    render();
+  },
+  impGen: () => generatePrint(),
+  impPrint: () => window.print(),
+  impCsv: () => downloadCsv(S.impFile, S.impCsv),
+  impShare: () => shareReport(),
+  impPdf: () => downloadPdf(),
+  presPrint: async (el) => {
+    if (el.dataset.kind === 'dia') {
+      S.impTpl = 'presenca-dia';
+      S.impDate = S.presenca ? S.presenca.date : todayISO();
+    } else {
+      S.impTpl = 'presenca-periodo';
+      S.impRange = { ...S.presencaRange };
+    }
+    S.tab = 'reports';
+    S.sub.reports = 'impressos';
+    S.impHtml = null;
+    S.impCsv = null;
+    render();
+    await generatePrint();
+  },
+});
+
+// Escolher um modelo preenche as perguntas (e o título, se estiver vazio)
+document.addEventListener('change', (e) => {
+  if (e.target.id !== 'formModel') return;
+  const m = FORM_MODELS[e.target.value];
+  if (!m) return;
+  const form = e.target.form;
+  form.querySelector('[name="questions"]').value = m.questions.join('\n');
+  const title = form.querySelector('[name="title"]');
+  if (m.title && !title.value.trim()) title.value = m.title;
+});
+
+document.addEventListener('change', async (e) => {
+  const el = e.target;
+  // Formulário de usuário: as permissões só aparecem para o cargo supervisor
+  if (el.name === 'role') {
+    const box = document.getElementById('permsBox');
+    if (box) box.hidden = el.value !== 'supervisor';
+  }
+  // Motivo da falta: salva quando a pessoa sai do campo
+  const motivo = el.id && el.id.match(/^pnote-(funcionario|freelancer)-(.+)$/);
+  if (motivo) {
+    await api('PUT', '/api/admin/presenca', presBody(motivo[1], motivo[2], 'falta'));
+    await loadTab();
+    render();
+    return;
+  }
+  if (el.id === 'camDate') {
+    if (!el.value) return;
+    S.camDate = el.value > todayISO() ? todayISO() : el.value;
+    await loadTab();
+    render();
+    return;
+  }
+  if (el.id === 'impDate') S.impDate = el.value || todayISO();
+  if (el.id === 'impDays') S.impDays = Math.min(60, Math.max(1, Number(el.value) || 7));
+});
+
+document.addEventListener('submit', (e) => {
+  if (e.target.id !== 'impRangeForm') return;
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  S.impRange = { from: fd.get('from'), to: fd.get('to') };
+  generatePrint();
+});
+
+// ================= abas agrupadas =================
+function groupSeg(grp, options) {
+  const cur = S.sub[grp];
+  return `<div class="seg">${options
+    .map(([k, l]) => `<button class="${cur === k ? 'on' : ''}" data-act="grpSet" data-grp="${grp}" data-key="${k}">${esc(l)}</button>`)
+    .join('')}</div>`;
+}
+
+function viewChecklistGrp() {
+  const opts = [['checklist', 'Checklist'], ['camara', 'Câmara fria']];
+  if (S.user.role === 'user') opts.push(['fichas', 'Fichas técnicas']);
+  const cur = S.sub.checklist;
+  const body = cur === 'camara' ? viewCamara() : cur === 'fichas' ? viewFichas() : viewChecklist();
+  return groupSeg('checklist', opts) + body;
+}
+
+function viewItensGrp() {
+  const body = S.sub.items === 'fichas' ? viewFichas()
+    : S.sub.items === 'embalagem' ? viewEmbalagem() : viewItems();
+  return groupSeg('items', [['itens', 'Itens'], ['fichas', 'Fichas técnicas'], ['embalagem', 'Embalagem']]) + body;
+}
+
+// Embalagem: contagem física separada do estoque do sistema, teto semanal
+// de gasto (administrador define e vê valores) e consumo por pedido quando
+// houver venda registrada na semana. Contar não muda o estoque do sistema.
+function viewEmbalagem() {
+  const d = S.embalagem;
+  if (!d) return '<p class="muted pad">Carregando embalagem…</p>';
+  const admin = S.user.role === 'admin';
+  const tetoCard = admin ? `
+  <div class="card pad">
+    <div class="name">Teto semanal de embalagem ${d.tetoSemanal != null ? money(d.tetoSemanal) : '<span class="tag orange">não definido</span>'}</div>
+    <div class="min">Semana de ${fmtDate(d.semana.inicio)} a ${fmtDate(d.semana.fim)} · gasto ${money(d.gastoSemana)} em ${d.comprasSemana} compra(s)${d.tetoSemanal != null ? ` · restante ${money(d.restanteTeto)} (${String(d.pctTeto).replace('.', ',')}% do teto)` : ''}${d.acimaDoTeto ? ' · <span class="tag red">⚠ acima do teto</span>' : ''}</div>
+    <div class="min">Compra de embalagem que estourar o teto só registra com aprovação de um administrador. ${d.pedidosSemana != null ? `Pedidos registrados na semana: ${d.pedidosSemana}${d.consumoPorPedido != null ? ` · consumo de embalagem por pedido ${money(d.consumoPorPedido)}` : ''}.` : 'Sem venda com pedidos registrada na semana, o consumo por pedido ainda não aparece.'}</div>
+    <div class="ing-row" style="margin-top:8px">
+      <input id="embTeto" type="number" min="0" step="any" inputmode="decimal" value="${d.tetoSemanal != null ? d.tetoSemanal : ''}" placeholder="Teto da semana (R$)" aria-label="Teto semanal de embalagem em reais">
+      <button class="btn primary small" data-act="embTetoSalvar">Salvar teto</button>
+      ${d.tetoSemanal != null ? '<button class="btn small" data-act="embTetoRemover">Remover teto</button>' : ''}
+    </div>
+  </div>` : '';
+  return `
+  <div class="row-between pad-top"><h2>Embalagem</h2></div>
+  <p class="muted">Contagem física separada do estoque do sistema: conte o que tem na prateleira e informe aqui. Contar não muda o estoque — a diferença fica registrada para conferir consumo, perda ou lançamento.${admin ? ' Se a contagem estiver certa, marque ajustar o estoque ao salvar.' : ''}</p>
+  ${tetoCard}
+  <div class="card pad">
+    <label>Data da contagem
+      <input id="embData" type="date" value="${esc(S.embalagemDate)}">
+    </label>
+    <div class="min">${d.resumo.contados} de ${d.resumo.itens} item(ns) com contagem · ${d.resumo.comDiferenca} com diferença para o sistema · ${d.resumo.semCusto} sem custo</div>
+  </div>
+  ${d.itens.length ? d.itens.map((i) => `
+  <div class="row">
+    <div>
+      <div class="name">${esc(i.nome)} ${i.semCusto ? '<span class="tag red">sem custo</span>' : ''}${i.diferenca != null && i.diferenca !== 0 ? `<span class="tag orange">diferença ${i.diferenca > 0 ? '+' : ''}${fmtQty(i.diferenca)}</span>` : ''}</div>
+      <div class="min">estoque do sistema ${fmtQty(i.estoqueSistema)} ${esc(i.unidade)}${i.contagemFisica != null ? ` · última contagem ${fmtQty(i.contagemFisica)} em ${fmtDate(i.contagemData)}` : ' · nunca contado'}${admin && i.custo ? ` · custo ${money(i.custo)}/${esc(i.unidade)}` : ''}</div>
+    </div>
+    <div class="btns">
+      <input class="emb-contagem" type="number" min="0" step="any" inputmode="decimal" data-item="${i.itemId}"
+        placeholder="contado" aria-label="Quantidade contada de ${esc(i.nome)}">
+    </div>
+  </div>`).join('') : '<div class="card pad center">Nenhum item de embalagem cadastrado ainda.</div>'}
+  ${admin ? '<label class="chk"><input type="checkbox" id="embAjustar"> Ajustar o estoque do sistema para a contagem (administrador)</label>' : ''}
+  <button class="btn primary" data-act="embContagemSalvar">Salvar contagem física</button>`;
+}
+
+function viewRelatoriosGrp() {
+  return groupSeg('reports', [['relatorios', 'Relatórios'], ['impressos', 'Impressos']]) +
+    (S.sub.reports === 'impressos' ? viewImpressos() : viewReports());
+}
+
+function viewRegistrosGrp() {
+  return groupSeg('logs', [['logs', 'Registros'], ['presenca', 'Presença']]) + (S.sub.logs === 'presenca' ? viewPresenca() : viewLogs());
+}
+
+function viewContaGrp() {
+  return viewAccount() + (S.user.role === 'admin' ? viewSobre() : '');
+}
+
+Object.assign(VIEWS, {
+  checklist: viewChecklistGrp,
+  items: viewItensGrp,
+  reports: viewRelatoriosGrp,
+  logs: viewRegistrosGrp,
+  account: viewContaGrp,
+});
+
+Object.assign(ACT, {
+  grpSet: async (el) => {
+    S.sub[el.dataset.grp] = el.dataset.key;
+    await loadTab();
+    render();
+  },
+});
+
+// ================= câmara fria =================
+const CAT_OPTIONS = [
+  'Caldo', 'Carne frita e temperada', 'Carne suína', 'Carne bovina cortada', 'Frango frito e temperado',
+  'Verduras', 'Molho verde', 'Bacon cortado', 'Calabresa', 'Base para sobá', 'Alho descascado', 'Carne de sol', 'Outro',
+];
+
+function camaraSeg() {
+  const opts = [['hoje', 'Hoje'], ['producao', 'Produção'], ['manut', 'Manutenção']];
+  return `<div class="seg">${opts.map(([k, l]) => `<button class="${S.camView === k ? 'on' : ''}" data-act="camView" data-key="${k}">${l}</button>`).join('')}</div>`;
+}
+
+function camAlertsBlock() {
+  const list = S.camAlertas || [];
+  if (!list.length) return '';
+  return `<section class="group">
+    <h3 class="danger-title">⚠ Câmara fria: pendências <span>${list.length}</span></h3>
+    ${list.map((a) => `
+      <article class="alert ${a.urgent ? 'red' : 'orange'}">
+        <div class="name">${a.urgent ? '🚨 ' : ''}${esc(a.title)}</div>
+        <div class="min">${esc(a.detail)}</div>
+      </article>`).join('')}
+  </section>`;
+}
+
+function camSlot(s, date) {
+  const r = s.record;
+  const status = r
+    ? `<div class="${r.outOfRange ? 'danger-title' : ''}"><b>${r.temp.toFixed(1).replace('.', ',')} °C</b> ${r.outOfRange ? '· FORA DA FAIXA' : '· dentro da faixa'} · ${esc(r.by || '—')} às ${fmtDateTime(r.at).slice(-5)}</div>`
+    : s.late
+      ? `<div class="danger-title"><b>ATRASADA</b> · limite era ${s.deadline}</div>`
+      : `<div class="min">${date === todayISO() ? `Verificar até ${s.deadline}` : 'Sem registro neste dia'}</div>`;
+  return `
+  <article class="item ${r ? (r.outOfRange ? 'st-urgent' : 'st-tem') : ''}">
+    <div class="name">${esc(s.label)}</div>
+    ${status}
+    <form class="extra" data-cam-form="${s.period}" data-cam-date="${date}">
+      <input name="temp" type="number" step="0.1" inputmode="decimal" placeholder="°C (ex.: -10)" value="${r ? r.temp : ''}" required>
+      <input name="note" placeholder="observação (opcional)" value="${r ? esc(r.note) : ''}">
+      <button class="btn primary" type="submit">${r ? 'Corrigir' : 'Salvar'} temperatura</button>
+    </form>
+  </article>`;
+}
+
+// Seletor de dia: só o administrador muda para dias anteriores
+function camDayBar(h) {
+  if (S.user.role !== 'admin') return ''; // só o administrador troca de dia
+  const passado = h.date !== h.today;
+  return `
+  <div class="datebar">
+    <button class="btn icon" data-act="camDay" data-delta="-1" aria-label="Dia anterior">‹</button>
+    <input type="date" id="camDate" value="${esc(h.date)}" max="${h.today}">
+    <button class="btn icon" data-act="camDay" data-delta="1" aria-label="Próximo dia" ${h.date >= h.today ? 'disabled' : ''}>›</button>
+    ${passado ? '<button class="btn small" data-act="camToday">Hoje</button>' : ''}
+  </div>
+  ${passado ? `<p class="muted"><b>Ajuste de dia anterior.</b> Só o administrador pode registrar ou corrigir este dia.</p>` : ''}`;
+}
+
+function viewCamara() {
+  const h = S.camHoje;
+  if (!h) return `${camaraSeg()}<p class="muted pad">Carregando…</p>`;
+  const manager = hasPerm('camara');
+  if (S.camView === 'producao') return `${camaraSeg()}${viewCamProducao()}`;
+  if (S.camView === 'manut') return `${camaraSeg()}${viewCamManut()}`;
+  const contagem = S.camContagem || [];
+  const hoje = h.date === h.today;
+  return `${camaraSeg()}
+  <div class="pad-top">
+    <h2>Câmara fria · ${fmtDate(h.date)}</h2>
+    <p class="muted">Faixa aceita: <b>${h.range.min} °C a ${h.range.max} °C</b>. Verifique no almoço e à noite.</p>
+  </div>
+  ${camDayBar(h)}
+  ${manager && hoje ? camAlertsBlock() : ''}
+  <section class="group"><h3>Temperatura ${hoje ? 'de hoje' : `de ${fmtDate(h.date)}`}</h3>${h.slots.map((s) => camSlot(s, h.date)).join('')}</section>
+  ${hoje ? `<section class="group">
+    <h3>Contagem do estoque <span>${contagem.filter((i) => i.counted != null).length}/${contagem.length}</span></h3>
+    <p class="muted">Conte os potes de cada lote e confirme. Lotes com quantidade 0 saem do estoque.</p>
+    ${contagem.length ? `
+      <div class="card list pad">
+        ${contagem.map((i) => `
+          <div class="log cam-row">
+            <div style="flex:1; min-width:0">
+              <div class="name">${esc(i.product)} <span class="tag">${esc(i.container || '')}</span></div>
+              <div class="min">lote ${esc(i.lot || '—')} · fab. ${fmtDate(i.producedDate)} · val. ${fmtDate(i.expiryDate)} ${i.validity === 'vencido' ? '<span class="tag red">vencido</span>' : i.validity === 'vence_breve' ? '<span class="tag orange">vence logo</span>' : ''}</div>
+            </div>
+            <input id="cnt-${i.id}" type="number" min="0" step="1" inputmode="numeric" value="${i.counted ?? i.qtyCurrent}" aria-label="Quantidade contada" style="width:90px">
+          </div>`).join('')}
+        <div class="btns"><button class="btn primary" data-act="camSaveCount">Salvar contagem de hoje</button></div>
+      </div>` : '<div class="card pad center">Nenhum lote em estoque. Registre a produção em "Produção".</div>'}
+  </section>` : ''}`;
+}
+
+function viewCamProducao() {
+  const lotes = S.camLotes || [];
+  const groups = groupBy(lotes, (b) => b.product);
+  return `
+  <div class="row-between pad-top">
+    <h2>Produção (potes)</h2>
+    <button class="btn primary small" data-act="camNewLote">+ Registrar produção</button>
+  </div>
+  <p class="muted">Validade padrão de 7 meses a partir da fabricação. Organizado do que vence primeiro.</p>
+  ${groups.length ? groups.map(([prod, list]) => `
+    <section class="group">
+      <h3>${esc(prod)} <span>${list.reduce((s, b) => s + b.qtyCurrent, 0)} un.</span></h3>
+      ${list.map((b) => `
+        <div class="row">
+          <div style="flex:1; min-width:0">
+            <div class="name">lote ${esc(b.lot || '—')} ${b.validity === 'vencido' ? '<span class="tag red">vencido</span>' : b.validity === 'vence_breve' ? '<span class="tag orange">vence em ' + b.daysToExpiry + ' dia(s)</span>' : ''}</div>
+            <div class="min">${esc(b.container || '')} · fab. ${fmtDate(b.producedDate)} · val. ${fmtDate(b.expiryDate)} · ${b.qtyCurrent} de ${b.qtyProduced} un.</div>
+          </div>
+          ${MANAGER.includes(S.user.role) ? `<button class="btn small danger" data-act="camDiscard" data-id="${b.id}">Descartar</button>` : ''}
+        </div>`).join('')}
+    </section>`).join('') : '<div class="card pad center">Nenhum lote em estoque.</div>'}
+  `;
+}
+
+// Equipamentos sugeridos no cadastro (pode digitar outro nome)
+const EQUIPMENT_SUGGESTIONS = ['Câmara fria', 'Freezer', 'Ventiladores', 'Climatizador', 'Ar condicionado', 'Coifa', 'Motor da coifa', 'Fogão'];
+
+function viewCamManut() {
+  const plans = S.camManut || [];
+  const manager = hasPerm('camara');
+  const groups = groupBy(plans, (p) => p.equipment || 'Câmara fria');
+  return `
+  <div class="row-between pad-top">
+    <h2>Manutenção dos equipamentos</h2>
+    ${manager ? '<button class="btn primary small" data-act="camNewManut">+ Nova</button>' : ''}
+  </div>
+  <p class="muted">Cada manutenção se repete no intervalo indicado (padrão: a cada 3 meses). O relatório de manutenção fica em Impressos.</p>
+  ${groups.length ? groups.map(([equip, list]) => `
+    <section class="group">
+      <h3>${esc(equip)} <span>${list.length}</span></h3>
+      ${list.map((p) => `
+        <div class="row">
+          <div style="flex:1; min-width:0">
+            <div class="name">${esc(p.name)} ${p.status === 'vencida' ? '<span class="tag red">vencida</span>' : p.status === 'proxima' ? '<span class="tag orange">próxima</span>' : '<span class="tag green">em dia</span>'}</div>
+            <div class="min">a cada ${p.intervalMonths} mês(es) · última: ${p.lastDone ? fmtDate(p.lastDone) : 'nunca'} · próxima: ${fmtDate(p.nextDue)}</div>
+            ${p.logs.length ? `<div class="when">Últimas: ${p.logs.map((l) => `${fmtDate(l.date)} (${esc(l.by || '—')})`).join(' · ')}</div>` : ''}
+          </div>
+          ${manager ? `<button class="btn small ok" data-act="camManutDone" data-id="${p.id}">✓ Feita hoje</button>` : ''}
+        </div>`).join('')}
+    </section>`).join('') : '<div class="card pad center">Nenhuma manutenção cadastrada.</div>'}
+  `;
+}
+
+Object.assign(VIEWS, { camara: viewCamara });
+
+Object.assign(ACT, {
+  camView: (el) => {
+    S.camView = el.dataset.key;
+    render();
+  },
+
+  camNewLote: () => {
+    const prods = [...new Set((S.camLotes || []).map((b) => b.product))];
+    openModal('Registrar produção', `
+      <label>Produto
+        <input name="product" required maxlength="120" list="prodList" placeholder="ex.: Caldo de galinha">
+        <datalist id="prodList">${prods.map((p) => `<option value="${esc(p)}">`).join('')}</datalist>
+      </label>
+      <label>Categoria
+        <select name="category">${CAT_OPTIONS.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join('')}</select>
+      </label>
+      <label>Recipiente
+        <input name="container" value="Pote 500ml" maxlength="60">
+      </label>
+      <label>Lote
+        <input name="lot" maxlength="60" placeholder="ex.: 30/11-01">
+      </label>
+      <label>Data de fabricação
+        <input name="producedDate" type="date" required value="${todayISO()}">
+      </label>
+      <label>Validade (vazio = 7 meses após a fabricação)
+        <input name="expiryDate" type="date">
+      </label>
+      <label>Quantidade de potes produzidos
+        <input name="qtyProduced" type="number" min="1" step="1" required inputmode="numeric">
+      </label>`,
+      async (fd) => {
+        await api('POST', '/api/camara/lotes', {
+          product: fd.get('product'),
+          category: fd.get('category'),
+          container: fd.get('container'),
+          lot: fd.get('lot'),
+          producedDate: fd.get('producedDate'),
+          expiryDate: fd.get('expiryDate') || undefined,
+          qtyProduced: Number(fd.get('qtyProduced')),
+        });
+        await loadTab();
+      }
+    );
+  },
+
+  camDiscard: async (el) => {
+    if (!confirm('Descartar este lote? Ele sai do estoque e fica registrado.')) return;
+    await api('PUT', `/api/camara/lotes/${el.dataset.id}/descartar`, {});
+    toast('Lote descartado');
+    await loadTab();
+    render();
+  },
+
+  camSaveCount: async () => {
+    const items = S.camContagem || [];
+    const counts = items.map((i) => {
+      const el = document.getElementById(`cnt-${i.id}`);
+      return { batchId: i.id, qty: el ? Number(el.value) : i.qtyCurrent };
+    });
+    await api('POST', '/api/camara/contagem', { date: todayISO(), counts });
+    toast('Contagem salva');
+    await loadTab();
+    render();
+  },
+
+  camNewManut: () => {
+    openModal('Nova manutenção', `
+      <label>Equipamento
+        <input name="equipment" required maxlength="80" list="equipList" value="Câmara fria" placeholder="ex.: Freezer 1">
+        <datalist id="equipList">${EQUIPMENT_SUGGESTIONS.map((e) => `<option value="${esc(e)}">`).join('')}</datalist>
+      </label>
+      <label>O que deve ser feito
+        <input name="name" required maxlength="120" placeholder="ex.: Limpeza do evaporador e borrachas">
+      </label>
+      <label>Repetir a cada (meses)
+        <input name="intervalMonths" type="number" min="1" max="24" value="3" required>
+      </label>`,
+      async (fd) => {
+        await api('POST', '/api/manutencao', {
+          equipment: fd.get('equipment'),
+          name: fd.get('name'),
+          intervalMonths: Number(fd.get('intervalMonths')),
+        });
+        await loadTab();
+      }
+    );
+  },
+
+  camManutDone: async (el) => {
+    await api('POST', `/api/camara/manutencao/${el.dataset.id}/feita`, { note: '' });
+    toast('Manutenção registrada');
+    await loadTab();
+    render();
+  },
+});
+
+// Temperatura: salva ao enviar o formulário de cada período
+document.addEventListener('submit', async (e) => {
+  const period = e.target.dataset.camForm;
+  if (!period) return;
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  try {
+    const r = await api('POST', '/api/camara/temperatura', {
+      period,
+      date: e.target.dataset.camDate,
+      temp: Number(fd.get('temp')),
+      note: fd.get('note') || '',
+    });
+    toast(r.outOfRange ? 'Temperatura FORA da faixa. O administrador foi avisado.' : 'Temperatura registrada');
+    await loadTab();
+    render();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+// ================= avisos com confirmação de leitura =================
+// Ao entrar, a pessoa vê cada aviso pendente em tela cheia e só segue depois de "Li e estou ciente".
+async function checkNotices() {
+  if (!S.user || S.user.role === 'superadmin') return;
+  try {
+    const { notices } = await api('GET', '/api/notices/pending');
+    if (notices.length) showNotice(notices, 0);
+  } catch {
+    /* sem conexão agora: tenta de novo na próxima entrada */
+  }
+}
+
+function showNotice(list, i) {
+  document.getElementById('noticeOverlay')?.remove();
+  const n = list[i];
+  const el = document.createElement('div');
+  el.id = 'noticeOverlay';
+  el.className = 'notice-overlay';
+  el.innerHTML = `
+    <div class="notice-card" role="alertdialog" aria-modal="true" aria-labelledby="noticeTitle">
+      <div class="notice-badge">⚠ AVISO IMPORTANTE${list.length > 1 ? ` · ${i + 1} de ${list.length}` : ''}</div>
+      <h2 id="noticeTitle">${esc(n.title)}</h2>
+      <p class="notice-text">${esc(n.body)}</p>
+      <p class="muted">Leia com atenção. Ao tocar no botão, você confirma que está ciente.</p>
+      <button class="btn primary block" id="noticeOk">Li e estou ciente</button>
+    </div>`;
+  document.body.appendChild(el);
+  el.querySelector('#noticeOk').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      await api('POST', `/api/notices/${n.id}/read`, {});
+    } catch (err) {
+      toast(err.message, 'error');
+      btn.disabled = false;
+      return;
+    }
+    if (i + 1 < list.length) showNotice(list, i + 1);
+    else el.remove();
+  });
+}
+
+function avisosBlock() {
+  if (!hasPerm('avisos')) return '';
+  const list = S.notices;
+  return `
+  <section class="group">
+    <div class="row-between">
+      <h3>Avisos com confirmação de leitura</h3>
+      <button class="btn primary small" data-act="newNotice">+ Novo aviso</button>
+    </div>
+    <p class="muted">Quem entrar no sistema precisa tocar em "Li e estou ciente". Aqui você vê quem já leu.</p>
+    ${list ? (list.length ? list.map(noticeAdminCard).join('') : '<p class="muted">Nenhum aviso publicado.</p>') : ''}
+  </section>`;
+}
+
+function noticeAdminCard(n) {
+  const total = n.read.length + n.pending.length;
+  return `
+  <div class="card pad notice-admin">
+    <div class="name">${esc(n.title)} <span class="tag">${n.target === 'pessoa' ? `👤 ${esc(n.targetName || '')}` : n.target === 'setor' ? esc(sectorLabel(n.sector)) : 'Todos'}</span></div>
+    <div class="min">${fmtDateTime(n.createdAt)} · lido por ${n.read.length} de ${total}</div>
+    <p class="notice-text">${esc(n.body)}</p>
+    ${n.pending.length
+      ? `<div class="pending-list"><b>Ainda não leram:</b> ${n.pending.map((p) => esc(p)).join(', ')}</div>`
+      : '<div class="ok-text">Todos leram ✔</div>'}
+    <details>
+      <summary>Quem leu</summary>
+      ${n.read.map((r) => `<div class="min">${esc(r.name)} · ${fmtDateTime(r.at)}</div>`).join('') || '<div class="min">ninguém ainda</div>'}
+    </details>
+    <div class="btns"><button class="btn danger small" data-act="deleteNotice" data-id="${n.id}">Excluir aviso</button></div>
+  </div>`;
+}
+
+Object.assign(ACT, {
+  newNotice: () => {
+    const sectors = SECTOR_KEYS_UI.map((k) => `<option value="setor:${k}">${esc(sectorLabel(k))}</option>`).join('');
+    const people = (S.users || [])
+      .filter((u) => u.active)
+      .map((u) => `<option value="pessoa:${esc(u.id)}">${esc(u.name)}</option>`)
+      .join('');
+    openModal(
+      'Novo aviso',
+      `<label>Título
+         <input name="title" required maxlength="150" placeholder="ex.: Mudança no preparo do caldo">
+       </label>
+       <label>Texto do aviso
+         <textarea name="body" required maxlength="2000" placeholder="Escreva a informação completa"></textarea>
+       </label>
+       <label>Para quem
+         <select name="target">
+           <option value="">Todos os funcionários</option>
+           <optgroup label="Setor">${sectors}</optgroup>
+           <optgroup label="Pessoa">${people}</optgroup>
+         </select>
+       </label>`,
+      async (fd) => {
+        const [kind, id] = String(fd.get('target') || '').split(':');
+        await api('POST', '/api/admin/notices', {
+          title: fd.get('title'),
+          body: fd.get('body'),
+          sector: kind === 'setor' ? id : null,
+          userId: kind === 'pessoa' ? id : null,
+        });
+        await loadTab();
+      }
+    );
+  },
+
+  deleteNotice: async (el) => {
+    if (!confirm('Excluir este aviso? Os registros de leitura também serão apagados.')) return;
+    await api('DELETE', `/api/admin/notices/${el.dataset.id}`);
+    toast('Aviso excluído');
+    await loadTab();
+    render();
+  },
+});
+
+
+// ================= financeiro (somente administradores) =================
+// Contas a pagar e a receber com baixa. A aba só existe para admin e a API recusa
+// supervisor/funcionário: funcionário comum não vê valores nem a aba.
+const finMoney = (v) => `R$ ${Number(v || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+// Valor grande diminui a fonte para caber dentro do cartão/linha sem vazar no celular.
+const finValorClass = (txt) => (txt.length >= 14 ? ' fin-muito-longo' : txt.length >= 12 ? ' fin-longo' : '');
+const finTotal = (label, valor, small, alert) => {
+  const txt = finMoney(valor);
+  return `<div class="card fin-total ${alert ? 'alert' : ''}"><span>${label}</span><b class="${finValorClass(txt).trim()}">${txt}</b><small>${small}</small></div>`;
+};
+// Titularidade PF x PJ: lançamentos da loja separados dos pessoais
+const FIN_TIT = {
+  pj: ['PJ', ''],
+  pf: ['PF', 'orange'],
+  duvidoso: ['Duvidoso', 'red'],
+};
+const FIN_SIT = {
+  vencido: ['vencido', 'red'],
+  vence_hoje: ['vence hoje', 'orange'],
+  a_vencer: ['a vencer', ''],
+  sem_vencimento: ['sem vencimento', 'orange'],
+  pago: ['pago', 'green'],
+  recebido: ['recebido', 'green'],
+};
+
+// Data que vale para o filtro por mês das contas em aberto: o vencimento.
+const finDataRef = (c) => c.vencimento || '';
+const finSoma = (list) => list.reduce((acc, c) => acc + Number(c.valor || 0), 0);
+// Total gasto/recebido no período: o valor que realmente foi pago/recebido.
+const finSomaPago = (list) => list.reduce((acc, c) => acc + Number(c.valorPago != null ? c.valorPago : c.valor || 0), 0);
+
+// Filtros da aba aberta — cada aba tem os seus, sem misturar. As datas inicial
+// e final já vêm como hoje e o período já abre aplicado em hoje; trocar as
+// datas nos campos não muda a lista até tocar no botão Filtrar.
+function finFiltroAba() {
+  const f = S.finFilter;
+  if (!FIN_TIT[f.titularidade]) f.titularidade = 'pj';
+  const hoje = todayISO();
+  if (!f.porAba[f.titularidade]) {
+    f.porAba[f.titularidade] = { busca: '', mes: '', de: hoje, ate: hoje, deAplicado: hoje, ateAplicado: hoje };
+  }
+  const aba = f.porAba[f.titularidade];
+  if (!aba.de) aba.de = hoje;
+  if (!aba.ate) aba.ate = hoje;
+  if (!aba.deAplicado) aba.deAplicado = aba.de;
+  if (!aba.ateAplicado) aba.ateAplicado = aba.ate;
+  return aba;
+}
+
+// Contas só da aba aberta (PJ, PF ou Duvidoso). Nada da outra titularidade
+// entra aqui: totais, blocos, vencidos e pagos da tela nascem todos daqui.
+function finContasDaAba() {
+  const d = S.financeiro;
+  if (!d) return [];
+  return (d.contas || []).filter((c) => (c.titularidade || 'pj') === S.finFilter.titularidade);
+}
+
+function finComBusca(list) {
+  const q = normText(finFiltroAba().busca || '');
+  if (!q) return list;
+  return list.filter((c) => normText(`${c.descricao} ${c.contraparte}`).includes(q));
+}
+
+// Contas em aberto da aba (a pagar, a receber e vencidas): filtro por mês do
+// vencimento e busca. O período de datas NÃO esconde conta em aberto.
+function finPendentes() {
+  const f = finFiltroAba();
+  let list = finContasDaAba().filter((c) => !c.pagoEm);
+  if (f.mes) list = list.filter((c) => finDataRef(c).slice(0, 7) === f.mes);
+  return finComBusca(list);
+}
+
+// Pagamentos efetuados e recebimentos da aba no período aplicado (data da
+// baixa entre a data inicial e a data final), do mais recente para o mais antigo.
+function finPagosPeriodo() {
+  const f = finFiltroAba();
+  const list = finContasDaAba().filter((c) => c.pagoEm && c.pagoEm >= f.deAplicado && c.pagoEm <= f.ateAplicado);
+  return finComBusca(list).sort((a, b) => (a.pagoEm < b.pagoEm ? 1 : a.pagoEm > b.pagoEm ? -1 : 0));
+}
+
+// Dias de atraso de uma conta vencida (para o aviso em vermelho ficar claro).
+function finDiasAtraso(c) {
+  const hoje = S.financeiro?.hoje || todayISO();
+  if (!c.vencimento || c.pagoEm) return 0;
+  const dias = Math.round((new Date(`${hoje}T12:00:00`) - new Date(`${c.vencimento}T12:00:00`)) / 86400000);
+  return dias > 0 ? dias : 0;
+}
+
+function finRow(c) {
+  const vencido = c.situacao === 'vencido' && !c.pagoEm;
+  const [sitLabel, sitClass] = FIN_SIT[c.situacao] || [c.situacao, ''];
+  const titulo = c.contraparte || c.descricao;
+  const detalhe = c.contraparte && c.descricao !== c.contraparte ? c.descricao : '';
+  const dias = vencido ? finDiasAtraso(c) : 0;
+  return `
+  <article class="item compact list-row fin-row ${vencido ? 'fin-vencido' : ''} ${c.pagoEm ? 'fin-pago' : ''}">
+    <div class="name">${esc(titulo)} ${vencido
+      ? `<span class="tag fin-tag-vencido">⚠ VENCIDO${dias ? ` há ${dias} dia${dias > 1 ? 's' : ''}` : ''}</span>`
+      : `<span class="tag ${sitClass}">${sitLabel}</span>`}
+      <span class="tag">${c.tipo === 'receber' ? 'a receber' : 'a pagar'}</span></div>
+    <div class="btns fin-btns">
+      <span class="fin-valor${finValorClass(finMoney(c.valor))}">${finMoney(c.valor)}</span>
+      ${c.pagoEm
+        ? `<button class="btn icon-btn square-btn" data-act="finUndo" data-id="${c.id}" title="Desfazer baixa" aria-label="Desfazer baixa">↩</button>`
+        : `<button class="btn ok icon-btn square-btn" data-act="finBaixa" data-id="${c.id}" title="Dar baixa (${c.tipo === 'receber' ? 'recebido' : 'pago'})" aria-label="Dar baixa">✓</button>`}
+      <button class="btn icon-btn square-btn" data-act="finEdit" data-id="${c.id}" title="Editar conta" aria-label="Editar conta">✎</button>
+    </div>
+    <div class="who fin-meta">${detalhe ? `${esc(detalhe)} · ` : ''}${c.vencimento ? `vence ${fmtDate(c.vencimento)}` : 'sem vencimento'}${vencido ? ` · <b class="fin-atraso">atrasado${dias ? ` há ${dias} dia${dias > 1 ? 's' : ''}` : ''}</b>` : ''}${c.pagoEm ? ` · ${c.tipo === 'receber' ? 'recebido' : 'pago'} em ${fmtDate(c.pagoEm)}${c.valorPago != null && c.valorPago !== c.valor ? ` (${finMoney(c.valorPago)})` : ''}${c.formaPagamento ? ` · ${esc(c.formaPagamento)}` : ''}` : ''}${c.observacoes ? ` · ${esc(c.observacoes)}` : ''}</div>
+  </article>`;
+}
+
+// Bloco repetido igual nas abas: título, quantidade e total sempre no mesmo lugar.
+function finBloco(titulo, list, vazio, classe = '', soma = finSoma) {
+  return `
+  <section class="group fin-bloco ${classe}">
+    <h3 class="fin-bloco-titulo"><span>${titulo} <span class="fin-bloco-qtd">${list.length}</span></span><b class="${finValorClass(finMoney(soma(list))).trim()}">${finMoney(soma(list))}</b></h3>
+    ${list.length ? list.map(finRow).join('') : `<div class="card pad center">${vazio}</div>`}
+  </section>`;
+}
+
+// Dentro do Financeiro: Contas (abas PJ/PF/Duvidoso) ou Compras por data.
+// As duas telas são só de administradores; funcionário não vê nem os valores.
+function finViewSwitch() {
+  const btn = (key, label) => `<button class="fin-view-btn ${S.finView === key ? 'on' : ''}" role="tab" aria-selected="${S.finView === key}" data-act="finView" data-key="${key}">${label}</button>`;
+  // Vendas são da loja: só existem na aba Pessoa Jurídica, nunca na PF.
+  const vendas = S.finFilter.titularidade === 'pj' ? btn('vendas', '📈 Vendas e repasse') : '';
+  return `<div class="fin-view-switch" role="tablist" aria-label="Contas, compras por data ou vendas">${btn('contas', 'Contas')}${btn('compras', '🛒 Compras por data')}${vendas}</div>`;
+}
+
+const VENDA_CANAL = { ifood: 'iFood', anotaai: 'Anota Aí', whatsapp: 'WhatsApp', balcao: 'Balcão' };
+const VENDA_TURNO = { almoco: 'Almoço', janta: 'Janta' };
+
+function vendaRow(v) {
+  const liq = v.liquido != null
+    ? `líquido ${finMoney(v.liquido)}${v.descontoRealPct != null ? ` (−${String(v.descontoRealPct).replace('.', ',')}%)` : ''}${v.dataRepasse ? ` · repasse ${fmtDate(v.dataRepasse)}` : ''}${v.contaReceberId ? ' · em Contas a receber' : ''}`
+    : v.liquidoEstimado != null
+      ? `<span class="estimativa">líquido estimado ${finMoney(v.liquidoEstimado)} (hipótese)</span> · repasse real não informado`
+      : 'repasse líquido não informado';
+  return `
+  <article class="item compact list-row fin-row">
+    <div class="name">${esc(v.canalRotulo)} · ${esc(v.turnoRotulo)}${v.pedidos != null ? ` <span class="tag">${v.pedidos} pedido(s)</span>` : ''}</div>
+    <div class="btns fin-btns">
+      <span class="fin-valor${finValorClass(finMoney(v.bruto))}">${finMoney(v.bruto)}</span>
+      <button class="btn icon-btn square-btn" data-act="vendaEdit" data-id="${v.id}" title="Editar venda" aria-label="Editar venda">✎</button>
+    </div>
+    <div class="who fin-meta">bruto ${finMoney(v.bruto)}${v.ticketMedio != null ? ` · ticket ${finMoney(v.ticketMedio)}` : ''} · ${liq}${v.observacoes ? ` · ${esc(v.observacoes)}` : ''}</div>
+  </article>`;
+}
+
+function viewVendas() {
+  const d = S.vendas;
+  const data = S.vendasDate;
+  const hoje = todayISO();
+  const nav = `
+  <div class="fin-compras-nav" aria-label="Escolher o dia das vendas">
+    <button class="btn fin-dia-btn" data-act="vendasDay" data-delta="-1" aria-label="Dia anterior">‹ Anterior</button>
+    <label class="fin-dia-campo">Data
+      <input id="vendasData" type="date" value="${esc(data)}" aria-label="Data das vendas">
+    </label>
+    <button class="btn fin-dia-btn" data-act="vendasDay" data-delta="1" aria-label="Dia seguinte">Seguinte ›</button>
+  </div>
+  ${data !== hoje ? '<button class="btn small fin-compras-hoje" data-act="vendasToday">Voltar para hoje</button>' : ''}`;
+  if (!d || d.data !== data) return `${nav}<p class="muted pad">Carregando vendas de ${fmtDate(data)}…</p>`;
+  const t = d.totais;
+  const grupoRows = (grupo) => Object.values(grupo).map((g) => `
+    <article class="item compact list-row fin-row">
+      <div class="name">${esc(g.rotulo)}</div>
+      <div class="btns fin-btns"><span class="fin-valor${finValorClass(finMoney(g.bruto))}">${finMoney(g.bruto)}</span></div>
+      <div class="who fin-meta">${g.lancamentos} lançamento(s)${g.pedidos != null ? ` · ${g.pedidos} pedido(s)` : ''} · líquido informado ${finMoney(g.liquidoInformado)}${g.liquidoEstimado ? ` · <span class="estimativa">estimado ${finMoney(g.liquidoEstimado)} (hipótese)</span>` : ''}</div>
+    </article>`).join('');
+  const fech = d.fechamento;
+  return `
+  ${nav}
+  <div class="row-between pad-top">
+    <h3>Vendas e repasse — PJ</h3>
+    <button class="btn primary small" data-act="vendaNew">+ Registrar venda</button>
+  </div>
+  <p class="muted fin-filtro-nota">Venda do dia por canal e turno, só da loja (PJ). Bruto separado do repasse líquido: repasse real do iFood informado entra em Contas a receber sem duplicar; sem informar, o líquido é estimativa marcada.</p>
+  ${d.avisoDesconto ? `<p class="muted fin-filtro-nota">⚠ ${esc(d.avisoDesconto)}</p>` : ''}
+  <div class="fin-totais">
+    ${finTotal('Venda bruta do dia', t.bruto, `${t.lancamentos} lançamento(s) · ${fmtDate(data)}`)}
+    ${finTotal('Pedidos', 0, t.pedidos != null ? `${t.pedidos} pedido(s)${t.ticketMedio != null ? ` · ticket ${finMoney(t.ticketMedio)}` : ''}` : 'pedidos não informados').replace(finMoney(0), t.pedidos != null ? String(t.pedidos) : '—')}
+    ${finTotal('Líquido informado', t.liquidoInformado, 'repasse real registrado')}
+    ${finTotal('Líquido estimado (hipótese)', t.liquidoEstimado, 'iFood sem repasse informado')}
+  </div>
+  <section class="group fin-bloco">
+    <h3 class="fin-bloco-titulo"><span>Por canal</span></h3>
+    ${grupoRows(d.porCanal)}
+  </section>
+  <section class="group fin-bloco">
+    <h3 class="fin-bloco-titulo"><span>Por turno</span></h3>
+    ${grupoRows(d.porTurno)}
+  </section>
+  <section class="group fin-bloco">
+    <h3 class="fin-bloco-titulo"><span>Lançamentos do dia <span class="fin-bloco-qtd">${d.vendas.length}</span></span><b>${finMoney(t.bruto)}</b></h3>
+    ${d.vendas.length ? d.vendas.map(vendaRow).join('') : '<div class="card pad center">Nenhuma venda registrada neste dia. Toque em Registrar venda e informe canal, turno e valor bruto.</div>'}
+  </section>
+  <div class="card pad">
+    ${fech.fechado
+      ? `<div class="name">✓ Dia fechado${fech.fechadoPor ? ` por ${esc(fech.fechadoPor)}` : ''}</div>
+         <div class="min">Fechamento simples: o dia foi conferido. Ainda dá para corrigir um lançamento; depois feche de novo.</div>
+         <button class="btn small" data-act="vendasReabrir">Reabrir o dia</button>`
+      : `<div class="name">Fechamento do dia</div>
+         <div class="min">Confira as vendas de ${fmtDate(data)} e feche o dia para a administração saber que já foi conferido.</div>
+         <button class="btn primary small" data-act="vendasFechar">Fechar o dia ✓</button>`}
+  </div>`;
+}
+
+function vendaForm(v) {
+  const x = v || { data: S.vendasDate, canal: 'ifood', turno: 'janta', bruto: '', pedidos: '', liquido: '', dataRepasse: '', observacoes: '' };
+  const opt = (val, label, sel) => `<option value="${val}" ${sel === val ? 'selected' : ''}>${label}</option>`;
+  return `
+    <label>Data da venda
+      <input name="data" type="date" required value="${esc(x.data)}">
+    </label>
+    <label>Canal
+      <select name="canal">${Object.entries(VENDA_CANAL).map(([k, l]) => opt(k, l, x.canal)).join('')}</select>
+    </label>
+    <label>Turno
+      <select name="turno">${Object.entries(VENDA_TURNO).map(([k, l]) => opt(k, l, x.turno)).join('')}</select>
+    </label>
+    <label>Venda bruta (R$)
+      <input name="bruto" inputmode="decimal" required value="${x.bruto === '' ? '' : esc(String(x.bruto).replace('.', ','))}" placeholder="ex.: 5.120,00">
+    </label>
+    <label>Pedidos (se souber)
+      <input name="pedidos" type="number" min="0" step="1" inputmode="numeric" value="${x.pedidos == null ? '' : esc(String(x.pedidos))}" placeholder="ex.: 74">
+    </label>
+    <label>Repasse líquido real (R$) — deixe vazio se ainda não souber
+      <input name="liquido" inputmode="decimal" value="${x.liquido == null || x.liquido === '' ? '' : esc(String(x.liquido).replace('.', ','))}" placeholder="ex.: 3.942,40">
+    </label>
+    <label>Data do repasse (quando cai na conta)
+      <input name="dataRepasse" type="date" value="${esc(x.dataRepasse || '')}">
+    </label>
+    <label>Observações
+      <input name="observacoes" maxlength="500" value="${esc(x.observacoes || '')}">
+    </label>
+    <p class="muted">Repasse real do iFood vira conta a receber PJ sem duplicar. Sem repasse informado, o líquido aparece como estimativa pela hipótese de desconto, marcada.</p>
+    ${v ? `<button type="button" class="btn danger small" data-act="vendaDelete" data-id="${v.id}">✕ Excluir este lançamento</button>` : ''}`;
+}
+
+function vendaBody(fd) {
+  return {
+    data: fd.get('data'), canal: fd.get('canal'), turno: fd.get('turno'),
+    bruto: fd.get('bruto'),
+    pedidos: fd.get('pedidos') === '' ? null : fd.get('pedidos'),
+    liquido: fd.get('liquido') === '' ? null : fd.get('liquido'),
+    dataRepasse: fd.get('dataRepasse') || null,
+    observacoes: fd.get('observacoes'),
+  };
+}
+
+async function vendasLoad() {
+  S.vendas = await api('GET', `/api/admin/vendas?data=${S.vendasDate}`);
+}
+
+const FIN_COMPRA_SIT = {
+  pago: ['pago', 'green'],
+  a_pagar: ['a pagar', 'orange'],
+  registrada: ['comprado', 'green'],
+};
+
+function finCompraRow(c) {
+  const [sitLabel, sitClass] = FIN_COMPRA_SIT[c.situacao] || [c.situacao, ''];
+  const qtd = c.quantidade != null
+    ? `${fmtQty(c.quantidade)} ${esc(c.unidade || 'unidade')}${c.precoUnitario != null ? ` × ${finMoney(c.precoUnitario)}` : ''}`
+    : 'quantidade não informada';
+  const meta = [
+    c.fornecedor ? esc(c.fornecedor) : 'fornecedor não informado',
+    qtd,
+    c.pagoEm ? `pago em ${fmtDate(c.pagoEm)}${c.formaPagamento ? ` · ${esc(c.formaPagamento)}` : ''}` : '',
+    !c.pagoEm && c.vencimento ? `vence ${fmtDate(c.vencimento)}` : '',
+    c.descricao ? esc(c.descricao) : '',
+  ].filter(Boolean).join(' · ');
+  return `
+  <article class="item compact list-row fin-row fin-compra-row">
+    <div class="name">${esc(c.item)} <span class="tag ${sitClass}">${sitLabel}</span></div>
+    <div class="btns fin-btns"><span class="fin-valor${finValorClass(finMoney(c.valor))}">${finMoney(c.valor)}</span></div>
+    <div class="who fin-meta">${meta}</div>
+  </article>`;
+}
+
+function viewComprasDia() {
+  const d = S.comprasDia;
+  const data = S.comprasDiaDate;
+  const hoje = todayISO();
+  // Compras por data vive dentro da aba aberta: na aba PJ só compras PJ, na
+  // aba PF só compras PF, em Duvidoso só duvidosas. Nada da outra
+  // titularidade aparece aqui, nem no total.
+  const key = S.finFilter.titularidade;
+  const rotulo = { pj: 'Pessoa Jurídica (PJ)', pf: 'Pessoa Física (PF)', duvidoso: 'Duvidoso — classificar' }[key];
+  const nav = `
+  <div class="fin-compras-nav" aria-label="Escolher o dia das compras">
+    <button class="btn fin-dia-btn" data-act="finComprasDay" data-delta="-1" aria-label="Dia anterior">‹ Anterior</button>
+    <label class="fin-dia-campo">Data
+      <input id="finComprasData" type="date" value="${esc(data)}" aria-label="Data das compras">
+    </label>
+    <button class="btn fin-dia-btn" data-act="finComprasDay" data-delta="1" aria-label="Dia seguinte">Seguinte ›</button>
+  </div>
+  ${data !== hoje ? '<button class="btn small fin-compras-hoje" data-act="finComprasToday">Voltar para hoje</button>' : ''}`;
+  if (!d || d.data !== data) {
+    return `${nav}<p class="muted pad">Carregando compras de ${fmtDate(data)}…</p>`;
+  }
+  const list = (d.compras || []).filter((c) => (c.titularidade || 'pj') === key);
+  const total = d.totais?.porTitularidade?.[key]?.total ?? list.reduce((sum, c) => sum + Number(c.valor || 0), 0);
+  return `
+  ${nav}
+  <div class="fin-totais fin-compras-totais">
+    ${finTotal(`Total comprado ${data === hoje ? 'hoje' : 'no dia'} — ${rotulo}`, total, `${list.length} compra(s) · ${fmtDate(data)}`)}
+  </div>
+  <p class="muted fin-filtro-nota">Tudo que foi comprado em <b>${fmtDate(data)}</b> em <b>${rotulo}</b>, item por item. Compra a prazo aparece no dia da compra, sem duplicar quando a conta vencer ou for paga.</p>
+  <section class="group fin-bloco">
+    <h3 class="fin-bloco-titulo"><span>${rotulo} <span class="fin-bloco-qtd">${list.length}</span></span><b class="${finValorClass(finMoney(total)).trim()}">${finMoney(total)}</b></h3>
+    ${list.length ? list.map(finCompraRow).join('') : `<div class="card pad center">Nenhuma compra ${key === 'pj' ? 'da loja (PJ)' : key === 'pf' ? 'pessoal (PF)' : 'duvidosa'} neste dia.</div>`}
+  </section>`;
+}
+
+function viewFinanceiro() {
+  if (S.user.role !== 'admin') return '<div class="card pad center">Financeiro só para administradores.</div>';
+  const d = S.financeiro;
+  if (!d) return '<p class="muted pad">Carregando financeiro…</p>';
+  const f = finFiltroAba();
+  const titularidade = S.finFilter.titularidade;
+  const todas = d.contas || [];
+  // Abas de formulário com separação total: na aba PJ a visualização é somente
+  // coisas da PJ; mudando de aba muda tudo, com o mesmo estilo. Nada da outra
+  // titularidade aparece nem filtra aqui.
+  const daAba = finContasDaAba();
+  // Meses só das contas em aberto desta aba + mês atual, para o filtro por mês
+  const meses = [...new Set([todayISO().slice(0, 7), ...daAba.filter((c) => !c.pagoEm).map((c) => finDataRef(c).slice(0, 7)).filter(Boolean)])].sort().reverse();
+  const mesLabel = (m) => { const [y, mm] = m.split('-'); return `${mm}/${y}`; };
+  const rotuloAba = { pj: 'Pessoa Jurídica', pf: 'Pessoa Física', duvidoso: 'Duvidoso' }[titularidade];
+  // Abas de formulário, nesta ordem: Pessoa Jurídica (a que abre), Pessoa
+  // Física e Duvidoso ao lado. O selo vermelho, dentro da própria aba, mostra
+  // quantas contas vencidas há nela, mesmo sem abrir.
+  const aba = (key, titulo, sub) => {
+    const vencidas = titularidade === key
+      ? todas.filter((c) => (c.titularidade || 'pj') === key && c.situacao === 'vencido' && !c.pagoEm).length
+      : 0;
+    return `<button class="fin-aba ${titularidade === key ? 'on' : ''}" role="tab" aria-selected="${titularidade === key}" data-act="finFilter" data-group="titularidade" data-key="${key}" aria-label="${titulo}${vencidas ? `, ${vencidas} conta(s) vencida(s)` : ''}">
+      ${vencidas ? `<span class="fin-aba-vencidas" title="${vencidas} conta(s) vencida(s)">⚠ ${vencidas}</span>` : ''}
+      <span class="fin-aba-titulo">${titulo}</span>
+      <small>${sub}</small></button>`;
+  };
+  const pendentes = finPendentes();
+  const aPagar = pendentes.filter((c) => c.tipo !== 'receber' && c.situacao !== 'vencido');
+  const aReceber = pendentes.filter((c) => c.tipo === 'receber' && c.situacao !== 'vencido');
+  const vencidos = pendentes.filter((c) => c.situacao === 'vencido');
+  // Pagamentos efetuados e recebimentos do período aplicado (abre em hoje)
+  const baixados = finPagosPeriodo();
+  const pagamentos = baixados.filter((c) => c.tipo !== 'receber');
+  const recebimentos = baixados.filter((c) => c.tipo === 'receber');
+  const periodoTxt = f.deAplicado === f.ateAplicado
+    ? (f.deAplicado === todayISO() ? `hoje, ${fmtDate(f.deAplicado)}` : fmtDate(f.deAplicado))
+    : `${fmtDate(f.deAplicado)} a ${fmtDate(f.ateAplicado)}`;
+  const datasPendentes = f.de !== f.deAplicado || f.ate !== f.ateAplicado;
+  const temFiltro = !!(f.busca || f.mes || f.deAplicado !== todayISO() || f.ateAplicado !== todayISO());
+  return `
+  <div class="row-between pad-top">
+    <h2>Financeiro</h2>
+    <button class="btn primary small" data-act="finNew">+ Nova conta</button>
+  </div>
+  <p class="muted">${esc(d.empresa?.nome || S.user.companyName || '')} · ${esc(companyCnpjText(d.empresa || S.user))}</p>
+  <div class="fin-abas" role="tablist" aria-label="Pessoa jurídica, pessoa física ou duvidoso">
+    ${aba('pj', 'Pessoa Jurídica', 'PJ')}
+    ${aba('pf', 'Pessoa Física', 'PF')}
+    ${aba('duvidoso', 'Duvidoso', 'classificar')}
+  </div>
+  <div class="fin-painel" role="tabpanel" aria-label="Financeiro de ${rotuloAba}">
+  ${finViewSwitch()}
+  ${S.finView === 'vendas' && titularidade === 'pj' ? viewVendas() : S.finView === 'compras' ? viewComprasDia() : `
+  <div class="fin-totais">
+    ${finTotal('A pagar', finSoma(pendentes.filter((c) => c.tipo !== 'receber')), `${pendentes.filter((c) => c.tipo !== 'receber').length} conta(s) em aberto`)}
+    ${finTotal('Vencido / atrasado', finSoma(vencidos), `${vencidos.length} conta(s)`, vencidos.length > 0)}
+    ${finTotal('A receber', finSoma(pendentes.filter((c) => c.tipo === 'receber')), `${pendentes.filter((c) => c.tipo === 'receber').length} conta(s) em aberto`)}
+    ${finTotal('Pagos e recebidos', finSomaPago(baixados), `${baixados.length} conta(s) · ${periodoTxt}`)}
+  </div>
+  <section class="fin-periodo" aria-label="Período de pagamentos e recebimentos">
+    <h3 class="fin-periodo-titulo">Pagamentos e recebimentos do período</h3>
+    <div class="fin-periodo-campos">
+      <label>Data inicial
+        <input id="finDe" data-fin-field="de" type="date" value="${esc(f.de)}">
+      </label>
+      <label>Data final
+        <input id="finAte" data-fin-field="ate" type="date" value="${esc(f.ate)}">
+      </label>
+      <button class="btn primary fin-filtrar" data-act="finFiltrar">Filtrar</button>
+      <button class="btn fin-hoje" data-act="finHoje">Hoje</button>
+    </div>
+    <p class="muted fin-filtro-nota" id="finPeriodoNota">${datasPendentes
+      ? 'Datas alteradas: toque em <b>Filtrar</b> para listar os pagamentos e recebimentos desse período.'
+      : `Mostrando pagamentos efetuados e recebimentos de <b>${periodoTxt}</b>, só de ${rotuloAba}.`}</p>
+    <div class="fin-totais fin-totais-periodo">
+      ${finTotal('Total gasto no período', finSomaPago(pagamentos), `${pagamentos.length} pagamento(s) efetuado(s)`)}
+      ${finTotal('Total recebido no período', finSomaPago(recebimentos), `${recebimentos.length} recebimento(s)`)}
+    </div>
+  </section>
+  <div class="fin-filtros">
+    <label>Mês (contas em aberto)
+      <select id="finMes" data-fin-field="mes">
+        <option value="">Todos os meses</option>
+        ${meses.map((m) => `<option value="${m}" ${f.mes === m ? 'selected' : ''}>${mesLabel(m)}</option>`).join('')}
+      </select>
+    </label>
+    ${temFiltro ? '<button class="btn small fin-limpar" data-act="finClearFilters">Limpar filtros</button>' : ''}
+  </div>
+  <div class="search-box"><input id="finSearch" type="search" placeholder="Buscar fornecedor, cliente ou descrição…" value="${esc(f.busca || '')}"></div>
+  ${finBloco('Contas a pagar', aPagar, `Nenhuma conta a pagar de ${rotuloAba} neste filtro.`)}
+  ${finBloco('Contas a receber', aReceber, `Nenhuma conta a receber de ${rotuloAba} neste filtro.`)}
+  ${finBloco('⚠ Vencidos e atrasados', vencidos, `Nenhuma conta vencida de ${rotuloAba}. 🎉`, 'fin-bloco-vencidos')}
+  ${finBloco('Pagamentos efetuados', pagamentos, `Nenhum pagamento efetuado de ${rotuloAba} em ${periodoTxt}.`, '', finSomaPago)}
+  ${finBloco('Recebimentos', recebimentos, `Nenhum recebimento de ${rotuloAba} em ${periodoTxt}.`, '', finSomaPago)}
+  `}
+  </div>`;
+}
+
+function finForm(c, titularidadePadrao) {
+  const v = c || { tipo: 'pagar', titularidade: titularidadePadrao || 'pj', descricao: '', contraparte: '', valor: '', vencimento: '', pagoEm: '', valorPago: '', formaPagamento: '', observacoes: '' };
+  return `
+    <label>Tipo
+      <select name="tipo">
+        <option value="pagar" ${v.tipo === 'pagar' ? 'selected' : ''}>A pagar (fornecedor)</option>
+        <option value="receber" ${v.tipo === 'receber' ? 'selected' : ''}>A receber (cliente)</option>
+      </select>
+    </label>
+    <label>Titularidade (de quem é a conta)
+      <select name="titularidade">
+        <option value="pj" ${(v.titularidade || 'pj') === 'pj' ? 'selected' : ''}>Pessoa Jurídica (PJ) — loja</option>
+        <option value="pf" ${v.titularidade === 'pf' ? 'selected' : ''}>Pessoa Física (PF) — pessoal</option>
+        <option value="duvidoso" ${v.titularidade === 'duvidoso' ? 'selected' : ''}>Duvidoso (classificar depois)</option>
+      </select>
+    </label>
+    <label>Fornecedor / cliente
+      <input name="contraparte" maxlength="150" value="${esc(v.contraparte || '')}" placeholder="ex.: SPAL, Bello Alimentos">
+    </label>
+    <label>Descrição
+      <input name="descricao" maxlength="200" value="${esc(v.descricao || '')}" placeholder="ex.: Boleto Coca-Cola, aluguel">
+    </label>
+    <label>Valor (R$)
+      <input name="valor" inputmode="decimal" required value="${v.valor === '' ? '' : esc(String(v.valor).replace('.', ','))}" placeholder="ex.: 685,84">
+    </label>
+    <label>Vencimento (deixe vazio se não tiver data)
+      <input name="vencimento" type="date" value="${esc(v.vencimento || '')}">
+    </label>
+    <label class="chk"><input type="checkbox" name="compra" ${v.origem === 'compra-manual' || v.compra ? 'checked' : ''}> É compra (aparece em Compras por data)</label>
+    <label>Data da compra (se for compra)
+      <input name="dataCompra" type="date" value="${esc(v.dataCompra || v.pagoEm || todayISO())}">
+    </label>
+    <label>Observações
+      <input name="observacoes" maxlength="500" value="${esc(v.observacoes || '')}">
+    </label>
+    ${c ? `<button type="button" class="btn danger small" data-act="finDelete" data-id="${c.id}">✕ Excluir esta conta</button>` : ''}`;
+}
+
+function finBody(fd) {
+  return {
+    tipo: fd.get('tipo'),
+    titularidade: fd.get('titularidade') || 'pj',
+    contraparte: fd.get('contraparte'),
+    descricao: fd.get('descricao'),
+    valor: fd.get('valor'),
+    vencimento: fd.get('vencimento') || null,
+    compra: fd.has('compra'),
+    dataCompra: fd.get('dataCompra') || null,
+    observacoes: fd.get('observacoes'),
+  };
+}
+
+async function finReload() {
+  const [contas, comprasDia, vendas] = await Promise.all([
+    api('GET', '/api/admin/financeiro?situacao=todos'),
+    api('GET', `/api/admin/financeiro/compras-dia?data=${S.comprasDiaDate}`),
+    api('GET', `/api/admin/vendas?data=${S.vendasDate}`),
+  ]);
+  S.financeiro = contas;
+  S.comprasDia = comprasDia;
+  S.vendas = vendas;
+}
+
+async function finComprasLoad() {
+  S.comprasDia = await api('GET', `/api/admin/financeiro/compras-dia?data=${S.comprasDiaDate}`);
+}
+
+Object.assign(VIEWS, { financeiro: viewFinanceiro });
+Object.assign(ACT, {
+  finView: async (el) => {
+    S.finView = ['compras', 'vendas'].includes(el.dataset.key) ? el.dataset.key : 'contas';
+    render();
+    if (S.finView === 'compras' && S.comprasDia?.data !== S.comprasDiaDate) {
+      await finComprasLoad();
+      render();
+    }
+    if (S.finView === 'vendas' && S.vendas?.data !== S.vendasDate) {
+      await vendasLoad();
+      render();
+    }
+  },
+  vendasDay: async (el) => {
+    S.vendasDate = shiftDate(S.vendasDate, Number(el.dataset.delta) || 0);
+    S.vendas = null;
+    render();
+    await vendasLoad();
+    render();
+  },
+  vendasToday: async () => {
+    S.vendasDate = todayISO();
+    S.vendas = null;
+    render();
+    await vendasLoad();
+    render();
+  },
+  vendaNew: () => {
+    openModal('Registrar venda do dia', vendaForm(null), async (fd) => {
+      const body = vendaBody(fd);
+      await api('POST', '/api/admin/vendas', body);
+      S.vendasDate = body.data;
+      await finReload();
+    }, 'Registrar venda');
+  },
+  vendaEdit: (el) => {
+    const v = (S.vendas?.vendas || []).find((x) => x.id === el.dataset.id);
+    if (!v) return;
+    openModal('Editar venda', vendaForm(v), async (fd) => {
+      const body = vendaBody(fd);
+      await api('PUT', `/api/admin/vendas/${v.id}`, body);
+      S.vendasDate = body.data;
+      await finReload();
+    });
+  },
+  vendaDelete: async (el) => {
+    if (!confirm('Excluir este lançamento de venda? A conta a receber do repasse ainda não recebida sai junto.')) return;
+    await api('DELETE', `/api/admin/vendas/${el.dataset.id}`);
+    closeModal();
+    await finReload();
+    toast('Venda excluída');
+    render();
+  },
+  vendasFechar: async () => {
+    S.vendas = await api('POST', '/api/admin/vendas/fechamento', { data: S.vendasDate });
+    toast('Dia fechado ✓');
+    render();
+  },
+  vendasReabrir: async () => {
+    S.vendas = await api('DELETE', `/api/admin/vendas/fechamento?data=${S.vendasDate}`);
+    toast('Dia reaberto');
+    render();
+  },
+  finComprasDay: async (el) => {
+    S.comprasDiaDate = shiftDate(S.comprasDiaDate, Number(el.dataset.delta) || 0);
+    S.comprasDia = null;
+    render();
+    await finComprasLoad();
+    render();
+  },
+  finComprasToday: async () => {
+    S.comprasDiaDate = todayISO();
+    S.comprasDia = null;
+    render();
+    await finComprasLoad();
+    render();
+  },
+  finFilter: (el) => {
+    S.finFilter[el.dataset.group] = el.dataset.key;
+    if (S.finFilter.titularidade !== 'pj' && S.finView === 'vendas') S.finView = 'contas';
+    render();
+  },
+  // Botão Filtrar: só aqui o período escolhido nas datas passa a valer
+  finFiltrar: () => {
+    const f = finFiltroAba();
+    const de = document.querySelector('#finDe')?.value || f.de;
+    const ate = document.querySelector('#finAte')?.value || f.ate;
+    if (!de || !ate) { toast('Preencha a data inicial e a data final.', 'error'); return; }
+    if (de > ate) { toast('A data inicial está maior que a data final. Confira as datas.', 'error'); return; }
+    f.de = de; f.ate = ate; f.deAplicado = de; f.ateAplicado = ate;
+    render();
+  },
+  // Volta o período para hoje (data inicial e final de hoje), já filtrado
+  finHoje: () => {
+    const f = finFiltroAba();
+    const hoje = todayISO();
+    f.de = hoje; f.ate = hoje; f.deAplicado = hoje; f.ateAplicado = hoje;
+    render();
+  },
+  finClearFilters: () => {
+    const f = finFiltroAba();
+    const hoje = todayISO();
+    f.busca = ''; f.mes = '';
+    f.de = hoje; f.ate = hoje; f.deAplicado = hoje; f.ateAplicado = hoje;
+    render();
+  },
+  finNew: () => {
+    openModal('Nova conta', finForm(null, S.finFilter.titularidade), async (fd) => {
+      await api('POST', '/api/admin/financeiro', finBody(fd));
+      await finReload();
+    }, 'Lançar conta');
+  },
+  finEdit: (el) => {
+    const c = (S.financeiro?.contas || []).find((x) => x.id === el.dataset.id);
+    if (!c) return;
+    openModal('Editar conta', finForm(c), async (fd) => {
+      await api('PUT', `/api/admin/financeiro/${c.id}`, {
+        ...finBody(fd),
+        pagoEm: c.pagoEm || null, valorPago: c.valorPago, formaPagamento: c.formaPagamento,
+      });
+      await finReload();
+    });
+  },
+  finDelete: async (el) => {
+    if (!confirm('Excluir esta conta do Financeiro? Não dá para desfazer.')) return;
+    await api('DELETE', `/api/admin/financeiro/${el.dataset.id}`);
+    closeModal();
+    await finReload();
+    toast('Conta excluída');
+    render();
+  },
+  finBaixa: (el) => {
+    const c = (S.financeiro?.contas || []).find((x) => x.id === el.dataset.id);
+    if (!c) return;
+    const verbo = c.tipo === 'receber' ? 'recebido' : 'pago';
+    openModal(`Dar baixa — ${c.contraparte || c.descricao}`, `
+      <p class="muted">Valor da conta: <b>${finMoney(c.valor)}</b>${c.vencimento ? ` · vence ${fmtDate(c.vencimento)}` : ''}</p>
+      <label>Data em que foi ${verbo}
+        <input name="pagoEm" type="date" required value="${todayISO()}">
+      </label>
+      <label>Valor ${verbo} (R$)
+        <input name="valorPago" inputmode="decimal" required value="${esc(String(c.valor).replace('.', ','))}">
+      </label>
+      <label>Forma de pagamento
+        <select name="formaPagamento">
+          <option value="">Não informar</option>
+          ${['Pix', 'Boleto', 'Dinheiro', 'Cartão', 'Transferência'].map((x) => `<option value="${x}">${x}</option>`).join('')}
+        </select>
+      </label>`, async (fd) => {
+      await api('POST', `/api/admin/financeiro/${c.id}/baixa`, {
+        pagoEm: fd.get('pagoEm'), valorPago: fd.get('valorPago'), formaPagamento: fd.get('formaPagamento'),
+      });
+      await finReload();
+    }, `Marcar ${verbo} ✓`);
+  },
+  finUndo: async (el) => {
+    if (!confirm('Desfazer a baixa? A conta volta a ficar pendente.')) return;
+    await api('POST', `/api/admin/financeiro/${el.dataset.id}/desfazer-baixa`, {});
+    await finReload();
+    toast('Baixa desfeita');
+    render();
+  },
+});
+
+// Busca do Financeiro: filtra sem recarregar a tela inteira a cada letra
+document.addEventListener('input', (e) => {
+  if (e.target.id !== 'finSearch') return;
+  finFiltroAba().busca = e.target.value;
+  const pos = e.target.selectionStart;
+  render();
+  const input = document.querySelector('#finSearch');
+  if (input) { input.focus(); input.setSelectionRange(pos, pos); }
+});
+// Filtros do Financeiro: o mês das contas em aberto aplica na hora; as datas
+// inicial/final só guardam a escolha — o período só muda no botão Filtrar.
+document.addEventListener('change', async (e) => {
+  if (e.target.id === 'embData') {
+    if (!e.target.value) return;
+    S.embalagemDate = e.target.value;
+    S.embalagem = null;
+    render();
+    try {
+      S.embalagem = await api('GET', `/api/embalagem?data=${S.embalagemDate}`);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+    render();
+    return;
+  }
+  if (e.target.id === 'vendasData') {
+    if (!e.target.value) return;
+    S.vendasDate = e.target.value;
+    S.vendas = null;
+    render();
+    try {
+      await vendasLoad();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+    render();
+    return;
+  }
+  if (e.target.id === 'finComprasData') {
+    if (!e.target.value) return;
+    S.comprasDiaDate = e.target.value;
+    S.comprasDia = null;
+    render();
+    try {
+      await finComprasLoad();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+    render();
+    return;
+  }
+  const field = e.target.dataset && e.target.dataset.finField;
+  if (!field) return;
+  const f = finFiltroAba();
+  f[field] = e.target.value || '';
+  if (field === 'mes') { render(); return; }
+  const nota = document.querySelector('#finPeriodoNota');
+  if (nota && (f.de !== f.deAplicado || f.ate !== f.ateAplicado)) {
+    nota.innerHTML = 'Datas alteradas: toque em <b>Filtrar</b> para listar os pagamentos e recebimentos desse período.';
+  }
+});
+
+// ---------- início ----------
+async function start() {
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
+  // Link de recuperação recebido por e-mail: abre direto a tela de senha nova
+  try {
+    const token = new URLSearchParams(location.search).get('redefinir');
+    if (token) {
+      S.resetToken = token;
+      S.authView = 'reset';
+    }
+  } catch { /* sem parâmetros: entrada normal */ }
+  await loadLoginCompanies();
+  if (S.authView === 'reset') {
+    render();
+    return;
+  }
+  if (S.token) {
+    try {
+      const { user } = await api('GET', '/api/me');
+      S.user = user;
+      S.tab = defaultTab(user);
+      if (user.mustChangePassword) render();
+      else {
+        await goTo(S.tab);
+        checkNotices();
+      }
+      return;
+    } catch {
+      resetSession();
+    }
+  }
+  render();
+}
+
+start();

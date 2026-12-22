@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Checklist de Compras">
+  <rect width="512" height="512" rx="96" fill="#ea580c"/>
+  <rect x="116" y="76" width="280" height="360" rx="28" fill="#fff8ec"/>
+  <rect x="196" y="52" width="120" height="56" rx="24" fill="#9a3412"/>
+  <g fill="none" stroke="#ea580c" stroke-width="26" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M168 190l34 34 62-70"/>
+    <path d="M168 300l34 34 62-70"/>
+  </g>
+  <g stroke="#9a3412" stroke-width="22" stroke-linecap="round">
+    <path d="M292 190h64"/>
+    <path d="M292 300h64"/>
+    <path d="M168 392h188"/>
+  </g>
+</svg>

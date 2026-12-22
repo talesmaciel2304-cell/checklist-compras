@@ -1,0 +1,2539 @@
+'use strict';
+
+// Testes de ponta a ponta da API com um PostgreSQL real (embutido, só para testes).
+const { test, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const http = require('http');
+const { PGlite } = require('@electric-sql/pglite');
+const { PGLiteSocketServer } = require('@electric-sql/pglite-socket');
+const { createPool, migrate } = require('../server/db');
+const { createApp } = require('../server/app');
+const { bootstrapSuperadmin } = require('../server/index');
+const { hashPassword } = require('../server/auth');
+
+// PGlite = PostgreSQL de verdade compilado para WASM (sem instalar nada). Só para testes.
+let db;
+let pgServer;
+let pool;
+let server;
+let base;
+const sentEmails = [];
+
+async function call(method, url, token, body) {
+  const headers = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const res = await fetch(base + url, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  return { status: res.status, data };
+}
+
+// "Hoje" no mesmo fuso do servidor (Brasília), para o teste não errar o dia
+function todayISO() {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Sao_Paulo' }).format(new Date());
+}
+
+before(async () => {
+  db = new PGlite();
+  const port = 54600 + Math.floor(Math.random() * 300);
+  pgServer = new PGLiteSocketServer({ db, port, host: '127.0.0.1' });
+  await pgServer.start();
+
+  const url = `postgres://postgres:postgres@127.0.0.1:${port}/postgres`;
+  // O servidor PGlite atende uma conexão por vez, então o pool de teste usa 1 conexão
+  pool = createPool(url, { max: 1 });
+  await migrate(pool);
+  await migrate(pool); // idempotente
+  assert.equal(await bootstrapSuperadmin(pool, { SUPERADMIN_USER: 'dono', SUPERADMIN_PASSWORD: 'superdono1' }), true);
+  assert.equal(await bootstrapSuperadmin(pool, { SUPERADMIN_USER: 'outro', SUPERADMIN_PASSWORD: 'superdono1' }), false);
+
+  // Envio de e-mail de mentira: guarda o que seria enviado (recuperação de senha)
+  const app = createApp({
+    pool,
+    mailer: { configured: true, kind: 'teste', send: async (msg) => { sentEmails.push(msg); } },
+  });
+  server = http.createServer(app);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  base = `http://127.0.0.1:${server.address().port}`;
+});
+
+after(async () => {
+  if (server) await new Promise((r) => server.close(r));
+  if (pool) await pool.end();
+  if (pgServer) await pgServer.stop();
+  if (db) await db.close();
+});
+
+test('login: senha errada é recusada e plataforma entra com usuário e senha', async () => {
+  const bad = await call('POST', '/api/login', null, { username: 'dono', password: 'errada' });
+  assert.equal(bad.status, 401);
+  const ok = await call('POST', '/api/login', null, { username: 'dono', password: 'superdono1' });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.data.user.role, 'superadmin');
+});
+
+let superToken;
+let lojaAdmin;
+let joao;
+let ana;
+let lojaId;
+let personalItemId;
+let outraAdminToken;
+
+test('plataforma cria empresa com modelo padrão e administrador', async () => {
+  superToken = (await call('POST', '/api/login', null, { username: 'dono', password: 'superdono1' })).data.token;
+  const created = await call('POST', '/api/platform/companies', superToken, {
+    name: 'Loja Exemplo',
+    slug: 'loja',
+    adminUsername: 'maria',
+    adminName: 'Maria Gerente',
+    adminPassword: 'maria123',
+    useTemplate: true,
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.data));
+  lojaId = created.data.id;
+
+  const dup = await call('POST', '/api/platform/companies', superToken, {
+    name: 'Outra', slug: 'loja', adminUsername: 'x1', adminName: 'X', adminPassword: 'senha123',
+  });
+  assert.equal(dup.status, 409);
+
+  const list = await call('GET', '/api/platform/companies', superToken);
+  const loja = list.data.companies.find((c) => c.slug === 'loja');
+  assert.equal(loja.items, 36, 'modelo genérico de exemplo');
+});
+
+test('login com empresa: admin da loja entra; superadmin não usa checklist', async () => {
+  const login = await call('POST', '/api/login', null, { company: 'loja', username: 'maria', password: 'maria123' });
+  assert.equal(login.status, 200);
+  lojaAdmin = login.data.token;
+  assert.equal(login.data.user.role, 'admin');
+
+  const wrongCompany = await call('POST', '/api/login', null, { company: 'outra', username: 'maria', password: 'maria123' });
+  assert.equal(wrongCompany.status, 401);
+
+  // Seletor em "Administrador da plataforma" (sem empresa): o admin da loja entra direto nela
+  const semEmpresa = await call('POST', '/api/login', null, { company: '', username: 'maria', password: 'maria123' });
+  assert.equal(semEmpresa.status, 200, JSON.stringify(semEmpresa.data));
+  assert.equal(semEmpresa.data.user.role, 'admin');
+  assert.equal(semEmpresa.data.user.companySlug, 'loja');
+  const semEmpresaSenhaErrada = await call('POST', '/api/login', null, { company: '', username: 'maria', password: 'errada' });
+  assert.equal(semEmpresaSenhaErrada.status, 401);
+
+  const checklistAsSuper = await call('GET', '/api/checklist', superToken);
+  assert.equal(checklistAsSuper.status, 403);
+});
+
+test('admin cria funcionários, item personalizado e controla permissões', async () => {
+  const j = await call('POST', '/api/admin/users', lojaAdmin, {
+    username: 'joao', name: 'João Cozinha', password: 'joao123', role: 'user', sectors: ['cozinha'], canBuy: true,
+  });
+  assert.equal(j.status, 201, JSON.stringify(j.data));
+  const a = await call('POST', '/api/admin/users', lojaAdmin, {
+    username: 'ana', name: 'Ana Recepção', password: 'ana12345', role: 'user', sectors: ['recepcao'], canBuy: false,
+  });
+  assert.equal(a.status, 201);
+
+  const dupUser = await call('POST', '/api/admin/users', lojaAdmin, {
+    username: 'joao', name: 'Outro', password: 'joao123', role: 'user', sectors: [],
+  });
+  assert.equal(dupUser.status, 409);
+
+  const badUser = await call('POST', '/api/admin/users', lojaAdmin, {
+    username: 'A B', name: 'x', password: 'joao123', role: 'user', sectors: [],
+  });
+  assert.equal(badUser.status, 400);
+
+  const users = (await call('GET', '/api/admin/users', lojaAdmin)).data.users;
+  joao = users.find((u) => u.username === 'joao').id;
+  ana = users.find((u) => u.username === 'ana').id;
+
+  // Item personalizado: só o João confere "Macarrão sobá seco" (mesmo estando no setor cozinha)
+  const noDays = await call('POST', '/api/admin/items', lojaAdmin, {
+    sector: 'cozinha', kind: 'estoque', name: 'Teste', group: 'x', days: [],
+  });
+  assert.equal(noDays.status, 201, 'sem dias escolhidos, o item vale todos os dias');
+
+  const created = await call('POST', '/api/admin/items', lojaAdmin, {
+    sector: 'cozinha', kind: 'estoque', name: 'Macarrão de teste (pessoal)', group: 'Gerais para produção',
+    minimum: '2 pacotes', days: [0, 1, 2, 3, 4, 5, 6], assignedUserId: joao,
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.data));
+  personalItemId = created.data.id;
+});
+
+test('funcionário vê só o próprio setor e os itens personalizados para ele', async () => {
+  joao = (await call('POST', '/api/login', null, { company: 'loja', username: 'joao', password: 'joao123' })).data.token;
+  ana = (await call('POST', '/api/login', null, { company: 'loja', username: 'ana', password: 'ana12345' })).data.token;
+  assert.ok(joao && ana);
+
+  const today = todayISO();
+  const jc = (await call('GET', `/api/checklist?date=${today}`, joao)).data;
+  const ac = (await call('GET', `/api/checklist?date=${today}`, ana)).data;
+
+  assert.ok(jc.items.some((i) => i.id === personalItemId && i.personal));
+  assert.ok(jc.items.every((i) => i.sector === 'cozinha'), 'João só vê cozinha');
+  assert.ok(ac.items.every((i) => i.sector === 'recepcao'), 'Ana só vê recepção');
+  assert.ok(!ac.items.some((i) => i.id === personalItemId), 'Ana não vê item personalizado do João');
+  assert.ok(jc.items.some((i) => i.name === 'Ovo'));
+  assert.ok(ac.items.some((i) => i.kind === 'tarefa'));
+  assert.ok(jc.items.length > 0 && ac.items.length > 0);
+});
+
+test('marcar TEM / COMPRAR, validações e pedido de compras', async () => {
+  const today = todayISO();
+  const jc = (await call('GET', `/api/checklist?date=${today}`, joao)).data;
+  const macarrao = jc.items.find((i) => i.id === personalItemId);
+
+  const buy = await call('PUT', '/api/checks', joao, {
+    itemId: personalItemId, date: today, status: 'comprar', qty: '2 pacotes', note: 'acabou',
+  });
+  assert.equal(buy.status, 200, JSON.stringify(buy.data));
+
+  const ovo = jc.items.find((i) => i.name === 'Ovo');
+  assert.equal((await call('PUT', '/api/checks', joao, { itemId: ovo.id, date: today, status: 'tem' })).status, 200);
+
+  // Ana não pode marcar item da cozinha
+  const forbidden = await call('PUT', '/api/checks', ana, { itemId: ovo.id, date: today, status: 'tem' });
+  assert.equal(forbidden.status, 404);
+
+  // Tarefa não gera compra
+  const ac = (await call('GET', `/api/checklist?date=${today}`, ana)).data;
+  const tarefa = ac.items.find((i) => i.kind === 'tarefa');
+  const tarefaBuy = await call('PUT', '/api/checks', ana, { itemId: tarefa.id, date: today, status: 'comprar' });
+  assert.equal(tarefaBuy.status, 400);
+  const feito = await call('PUT', '/api/checks', ana, { itemId: tarefa.id, date: today, status: 'tem' });
+  assert.equal(feito.status, 200);
+
+  // Data inválida
+  assert.equal((await call('PUT', '/api/checks', joao, { itemId: ovo.id, date: '2026-13-45', status: 'tem' })).status, 400);
+
+  const after1 = (await call('GET', `/api/checklist?date=${today}`, joao)).data;
+  assert.equal(after1.items.find((i) => i.id === personalItemId).status, 'comprar');
+  assert.equal(after1.items.find((i) => i.id === personalItemId).qty, '2 pacotes');
+  assert.ok(macarrao);
+
+  // Antes de confirmar, o pedido é só rascunho e não chega ao supervisor/recepção
+  const antes = (await call('GET', '/api/purchases', ana)).data.purchases;
+  assert.ok(!antes.some((x) => x.itemId === personalItemId), 'rascunho não aparece para o supervisor');
+  const drafts = (await call('GET', '/api/requests/draft', joao)).data.drafts;
+  assert.ok(drafts.some((x) => x.name === 'Macarrão de teste (pessoal)'), 'aparece no rascunho do João');
+  assert.equal((await call('POST', '/api/requests/confirm', joao, {})).status, 200);
+
+  const purchases = (await call('GET', '/api/purchases', ana)).data.purchases;
+  const p = purchases.find((x) => x.itemId === personalItemId);
+  assert.ok(p, 'pedido confirmado aparece para a recepção também');
+  assert.equal(p.qty, '2 pacotes');
+  assert.equal(p.requestedBy, 'João Cozinha');
+  assert.ok(!purchases.some((x) => x.name === 'Ovo'));
+
+  // Clicar de novo (mesmo status) limpa a marcação
+  assert.equal((await call('PUT', '/api/checks', joao, { itemId: ovo.id, date: today, status: null })).status, 200);
+  const cleared = (await call('GET', `/api/checklist?date=${today}`, joao)).data;
+  assert.equal(cleared.items.find((i) => i.id === ovo.id).status, null);
+});
+
+test('baixa de compra: só quem pode, e some da lista depois', async () => {
+  const purchases = (await call('GET', '/api/purchases', ana)).data.purchases;
+  const p = purchases.find((x) => x.itemId === personalItemId);
+
+  const denied = await call('POST', `/api/purchases/${p.checkId}`, ana, { bought: true });
+  assert.equal(denied.status, 403);
+
+  const done = await call('POST', `/api/purchases/${p.checkId}`, joao, { bought: true });
+  assert.equal(done.status, 200);
+
+  const after = (await call('GET', '/api/purchases', ana)).data.purchases;
+  assert.ok(!after.some((x) => x.itemId === personalItemId));
+
+  const today = todayISO();
+  const jc = (await call('GET', `/api/checklist?date=${today}`, joao)).data;
+  const item = jc.items.find((i) => i.id === personalItemId);
+  assert.equal(item.bought, true);
+});
+
+test('logs registram as ações; funcionário não acessa registros', async () => {
+  const logs = await call('GET', '/api/admin/logs?limit=500', lojaAdmin);
+  assert.equal(logs.status, 200);
+  const actions = logs.data.logs.map((l) => l.action);
+  assert.ok(actions.includes('marcou'));
+  assert.ok(actions.includes('comprou'));
+  assert.ok(actions.includes('usuario_criado'));
+  assert.ok(actions.includes('login'));
+  assert.equal((await call('GET', '/api/admin/logs', joao)).status, 403);
+  assert.equal((await call('GET', '/api/admin/items', ana)).status, 403);
+});
+
+test('itens: admin edita e desativa; usuário inativo não entra', async () => {
+  const items = (await call('GET', '/api/admin/items', lojaAdmin)).data.items;
+  const ovo = items.find((i) => i.name === 'Ovo');
+  const edit = await call('PUT', `/api/admin/items/${ovo.id}`, lojaAdmin, {
+    sector: 'cozinha', kind: 'estoque', name: 'Ovo', group: ovo.group, minimum: '30 unid', days: [0, 2, 4], active: true,
+  });
+  assert.equal(edit.status, 200);
+  const updated = (await call('GET', '/api/admin/items', lojaAdmin)).data.items.find((i) => i.id === ovo.id);
+  assert.equal(updated.minimum, '30 unid');
+  assert.deepEqual(updated.days, [0, 2, 4]);
+
+  const badSector = await call('PUT', `/api/admin/items/${ovo.id}`, lojaAdmin, {
+    sector: 'financeiro', kind: 'estoque', name: 'Ovo', days: [0],
+  });
+  assert.equal(badSector.status, 400);
+
+  const off = await call('PUT', `/api/admin/items/${ovo.id}`, lojaAdmin, {
+    sector: 'cozinha', kind: 'estoque', name: 'Ovo', days: [0], active: false,
+  });
+  assert.equal(off.status, 200);
+
+  const users = (await call('GET', '/api/admin/users', lojaAdmin)).data.users;
+  const anaRow = users.find((u) => u.username === 'ana');
+  const deact = await call('PUT', `/api/admin/users/${anaRow.id}`, lojaAdmin, {
+    name: 'Ana Recepção', role: 'user', sectors: ['recepcao'], canBuy: false, active: false,
+  });
+  assert.equal(deact.status, 200);
+  assert.equal((await call('POST', '/api/login', null, { company: 'loja', username: 'ana', password: 'ana12345' })).status, 401);
+
+  // admin não consegue desativar a si mesmo
+  const me = (await call('GET', '/api/me', lojaAdmin)).data.user;
+  const self = await call('PUT', `/api/admin/users/${me.id}`, lojaAdmin, {
+    name: 'Maria Gerente', role: 'admin', sectors: [], canBuy: true, active: false,
+  });
+  assert.equal(self.status, 400);
+});
+
+test('isolamento entre empresas e troca de senha', async () => {
+  await call('POST', '/api/platform/companies', superToken, {
+    name: 'Padaria Teste', slug: 'padaria', adminUsername: 'dono', adminName: 'Dono', adminPassword: 'padaria1', useTemplate: false,
+  });
+  outraAdminToken = (await call('POST', '/api/login', null, { company: 'padaria', username: 'dono', password: 'padaria1' })).data.token;
+  const pc = (await call('GET', `/api/checklist?date=${todayISO()}`, outraAdminToken)).data;
+  assert.equal(pc.items.length, 0, 'empresa nova sem modelo começa vazia');
+  const purchases = (await call('GET', '/api/purchases', outraAdminToken)).data.purchases;
+  assert.equal(purchases.length, 0, 'compras não vazam entre empresas');
+
+  const wrong = await call('POST', '/api/me/password', joao, { current: 'errada', new: 'novasenha1' });
+  assert.equal(wrong.status, 400);
+  const changed = await call('POST', '/api/me/password', joao, { current: 'joao123', new: 'novasenha1' });
+  assert.equal(changed.status, 200);
+  assert.equal((await call('POST', '/api/login', null, { company: 'loja', username: 'joao', password: 'joao123' })).status, 401);
+  assert.equal((await call('POST', '/api/login', null, { company: 'loja', username: 'joao', password: 'novasenha1' })).status, 200);
+});
+
+test('logout invalida a sessão; API protegida sem token', async () => {
+  const login = await call('POST', '/api/login', null, { company: 'loja', username: 'maria', password: 'maria123' });
+  const token = login.data.token;
+  assert.equal((await call('GET', '/api/me', token)).status, 200);
+  assert.equal((await call('POST', '/api/logout', token, {})).status, 200);
+  assert.equal((await call('GET', '/api/me', token)).status, 401);
+  assert.equal((await call('GET', '/api/checklist', null)).status, 401);
+});
+
+test('superadmin redefine senha de admin de empresa', async () => {
+  const r = await call('POST', `/api/platform/companies/${lojaId}/reset-password`, superToken, {
+    username: 'maria', password: 'provisoria-maria',
+  });
+  assert.equal(r.status, 200);
+  const login = await call('POST', '/api/login', null, { company: 'loja', username: 'maria', password: 'provisoria-maria' });
+  assert.equal(login.status, 200);
+  assert.equal(login.data.user.mustChangePassword, true, 'senha provisória obriga troca');
+  assert.equal((await call('GET', '/api/checklist', login.data.token)).status, 403, 'não libera tela antes da troca');
+  const changed = await call('POST', '/api/me/password', login.data.token, {
+    current: 'provisoria-maria', new: 'nova-maria1',
+  });
+  assert.equal(changed.status, 200);
+  assert.equal((await call('POST', '/api/login', null, { company: 'loja', username: 'maria', password: 'nova-maria1' })).status, 200);
+});
+
+// ---------- tarefas, alertas, supervisor, envio do pedido e relatórios ----------
+
+function shiftDays(n) {
+  const [y, m, d] = todayISO().split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10);
+}
+
+let liaToken;
+let joaoUserId;
+let extintorId;
+let remarcadaId;
+let atrasadaId;
+let supervisorToken;
+let itemComprado;
+
+test('tarefas: admin cria; só o responsável vê; status com quem fez e data/hora', async () => {
+  // O teste de redefinição de senha acima encerra as sessões da Maria: entra de novo
+  lojaAdmin = (await call('POST', '/api/login', null, { company: 'loja', username: 'maria', password: 'nova-maria1' })).data.token;
+  // "joao" aqui é o token de sessão; o id do usuário é necessário para atribuir tarefas
+  joaoUserId = (await call('GET', '/api/admin/users', lojaAdmin)).data.users.find((u) => u.username === 'joao').id;
+  const bad = await call('POST', '/api/admin/tasks', lojaAdmin, { title: 'x', startDate: 'nao-data', recurrence: 'none', sector: 'cozinha' });
+  assert.equal(bad.status, 400);
+  const semDestino = await call('POST', '/api/admin/tasks', lojaAdmin, { title: 'x', startDate: todayISO(), recurrence: 'none' });
+  assert.equal(semDestino.status, 400);
+
+  const t = await call('POST', '/api/admin/tasks', lojaAdmin, {
+    title: 'Conferir validade dos extintores', details: 'Ver a data no rótulo', assignedUserId: joaoUserId,
+    startDate: todayISO(), recurrence: 'none', urgent: true,
+  });
+  assert.equal(t.status, 201, JSON.stringify(t.data));
+  extintorId = t.data.id;
+
+  await call('POST', '/api/admin/users', lojaAdmin, {
+    username: 'lia', name: 'Lia Recepção', password: 'lia12345', role: 'user', sectors: ['recepcao'],
+  });
+  liaToken = (await call('POST', '/api/login', null, { company: 'loja', username: 'lia', password: 'lia12345' })).data.token;
+
+  const jm = (await call('GET', '/api/tasks/mine', joao)).data;
+  const mine = jm.tasks.find((x) => x.taskId === extintorId);
+  assert.ok(mine && mine.urgent, 'João vê a tarefa urgente');
+  assert.ok(!(await call('GET', '/api/tasks/mine', liaToken)).data.tasks.some((x) => x.taskId === extintorId), 'Lia não vê');
+  assert.equal((await call('PUT', `/api/tasks/${extintorId}/occurrence`, liaToken, { date: todayISO(), status: 'feito' })).status, 404);
+
+  assert.equal((await call('PUT', `/api/tasks/${extintorId}/occurrence`, joao, { date: todayISO(), status: 'em_andamento' })).status, 200);
+  assert.equal((await call('PUT', `/api/tasks/${extintorId}/occurrence`, joao, { date: todayISO(), status: 'feito', note: 'todos ok' })).status, 200);
+  const feito = (await call('GET', '/api/tasks/mine', joao)).data.tasks.find((x) => x.taskId === extintorId);
+  assert.equal(feito.status, 'feito');
+  assert.equal(feito.doneBy, 'João Cozinha');
+  assert.ok(feito.doneAt, 'registra data e hora');
+});
+
+test('não realizado com nova data: aparece no dia remarcado para o responsável', async () => {
+  const t = await call('POST', '/api/admin/tasks', lojaAdmin, {
+    title: 'Trocar filtro do exaustor', assignedUserId: joaoUserId, startDate: todayISO(), recurrence: 'none',
+  });
+  remarcadaId = t.data.id;
+  const newDate = shiftDays(3);
+  assert.equal((await call('PUT', `/api/tasks/${remarcadaId}/occurrence`, joao, { date: todayISO(), status: 'nao_realizado', note: 'sem peça' })).status, 400, 'precisa da nova data');
+  assert.equal((await call('PUT', `/api/tasks/${remarcadaId}/occurrence`, joao, { date: todayISO(), status: 'nao_realizado', newDate: todayISO() })).status, 400, 'nova data depois da atual');
+  assert.equal((await call('PUT', `/api/tasks/${remarcadaId}/occurrence`, joao, { date: todayISO(), status: 'nao_realizado', newDate, note: 'sem peça' })).status, 200);
+
+  const hoje = (await call('GET', '/api/tasks/mine', joao)).data.tasks.find((x) => x.taskId === remarcadaId);
+  assert.equal(hoje.status, 'nao_realizado');
+  assert.equal(hoje.rescheduleTo, newDate);
+
+  const naData = (await call('GET', `/api/tasks/mine?date=${newDate}`, joao)).data.tasks.find((x) => x.taskId === remarcadaId);
+  assert.ok(naData, 'aparece na nova data');
+  assert.equal(naData.status, 'pendente');
+  assert.equal(naData.rescheduledFrom, todayISO());
+});
+
+test('alertas: tarefa atrasada vira "não verificado" em destaque; urgente é contado', async () => {
+  const t = await call('POST', '/api/admin/tasks', lojaAdmin, {
+    title: 'Limpar banheiro dos funcionários', assignedUserId: joaoUserId, startDate: shiftDays(-2), recurrence: 'none', urgent: true,
+  });
+  atrasadaId = t.data.id;
+
+  await call('POST', '/api/admin/users', lojaAdmin, {
+    username: 'carlos', name: 'Carlos Supervisor', password: 'carlos12', role: 'supervisor', sectors: ['cozinha', 'recepcao'], canBuy: false,
+  });
+  supervisorToken = (await call('POST', '/api/login', null, { company: 'loja', username: 'carlos', password: 'carlos12' })).data.token;
+  assert.equal((await call('GET', '/api/tasks/alerts', supervisorToken)).status, 200);
+
+  const alerts = (await call('GET', '/api/tasks/alerts', supervisorToken)).data;
+  const a = alerts.alerts.find((x) => x.taskId === atrasadaId);
+  assert.ok(a, 'aparece nos alertas');
+  assert.equal(a.kind, 'nao_verificado');
+  assert.ok(alerts.urgentCount >= 1);
+  assert.ok(!alerts.alerts.some((x) => x.taskId === extintorId), 'tarefa feita não é alerta');
+  const naoRealizada = alerts.alerts.find((x) => x.taskId === remarcadaId);
+  assert.ok(naoRealizada && naoRealizada.kind === 'nao_realizado', 'não realizado aparece ao supervisor');
+  // Funcionário não vê alertas
+  assert.equal((await call('GET', '/api/tasks/alerts', joao)).status, 403);
+});
+
+test('supervisor cria tarefas e listas, mas não gerencia usuários nem registros', async () => {
+  const t = await call('POST', '/api/admin/tasks', supervisorToken, {
+    title: 'Conferir caixa', sector: 'recepcao', startDate: todayISO(), recurrence: 'weekly',
+  });
+  assert.equal(t.status, 201);
+  const items = await call('POST', '/api/admin/items', supervisorToken, {
+    sector: 'recepcao', kind: 'estoque', name: 'Sacolas teste', group: 'Frente de caixa', days: [0, 1, 2, 3, 4, 5, 6],
+  });
+  assert.equal(items.status, 201);
+  assert.equal((await call('GET', '/api/admin/users', supervisorToken)).status, 200, 'supervisor vê a lista para atribuir tarefas');
+  assert.equal((await call('POST', '/api/admin/users', supervisorToken, {
+    username: 'intruso', name: 'Intruso', password: 'intruso1', role: 'user',
+  })).status, 403, 'supervisor não cria usuários');
+  assert.equal((await call('GET', '/api/admin/logs', supervisorToken)).status, 403);
+  assert.equal((await call('GET', '/api/reports', supervisorToken)).status, 200);
+});
+
+test('envio do pedido: quem pode dá o envio e fica registrado; sem permissão é recusado', async () => {
+  const jc = (await call('GET', `/api/checklist?date=${todayISO()}`, joao)).data;
+  itemComprado = jc.items.find((i) => i.kind === 'estoque' && !i.personal && i.status === null);
+  assert.ok(itemComprado, 'há item de estoque disponível');
+  assert.equal((await call('PUT', '/api/checks', joao, { itemId: itemComprado.id, date: todayISO(), status: 'comprar', qty: '3' })).status, 200);
+  assert.equal((await call('POST', '/api/requests/confirm', joao, {})).status, 200);
+
+  assert.equal((await call('POST', '/api/purchases/send', liaToken, {})).status, 403);
+  const sent = await call('POST', '/api/purchases/send', joao, {});
+  assert.equal(sent.status, 200);
+  assert.ok(sent.data.count >= 1);
+
+  const list = (await call('GET', '/api/purchases', joao)).data.purchases;
+  const p = list.find((x) => x.itemId === itemComprado.id);
+  assert.ok(p.sentAt, 'marca a hora do envio');
+
+  const logs = (await call('GET', '/api/admin/logs?limit=500', lojaAdmin)).data.logs.map((l) => l.action);
+  assert.ok(logs.includes('pedido_enviado'));
+});
+
+test('relatórios: produtos pedidos, comprados, mais pedidos e tarefas', async () => {
+  const today = todayISO();
+  const r = await call('GET', `/api/reports?from=${shiftDays(-3)}&to=${today}`, lojaAdmin);
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.ok(r.data.requested.some((x) => x.name === itemComprado.name));
+  assert.ok(r.data.topItems.some((x) => x.name === itemComprado.name));
+  assert.ok(r.data.tasks.done.some((x) => x.taskId === extintorId));
+  assert.ok(r.data.tasks.notDone.some((x) => x.taskId === atrasadaId));
+
+  assert.equal((await call('GET', `/api/reports?from=${today}&to=${shiftDays(-5)}`, lojaAdmin)).status, 400);
+  assert.equal((await call('GET', `/api/reports`, joao)).status, 403);
+
+  // Baixa de compra aparece em "comprados"
+  const purchase = (await call('GET', '/api/purchases', joao)).data.purchases.find((x) => x.itemId === itemComprado.id);
+  assert.equal((await call('POST', `/api/purchases/${purchase.checkId}`, joao, { bought: true })).status, 200);
+  const r2 = (await call('GET', `/api/reports?from=${today}&to=${today}`, lojaAdmin)).data;
+  assert.ok(r2.bought.some((x) => x.name === itemComprado.name));
+});
+
+test('tarefa diária aparece todos os dias a partir do início', async () => {
+  const t = await call('POST', '/api/admin/tasks', lojaAdmin, {
+    title: 'Ver estoque de bebidas', assignedUserId: joaoUserId, startDate: todayISO(), recurrence: 'daily',
+  });
+  assert.equal(t.status, 201, JSON.stringify(t.data));
+  for (const n of [0, 1, 6]) {
+    const day = (await call('GET', `/api/tasks/mine?date=${shiftDays(n)}`, joao)).data.tasks;
+    assert.ok(day.some((x) => x.taskId === t.data.id), `aparece no dia +${n}`);
+  }
+  const antes = (await call('GET', `/api/tasks/mine?date=${shiftDays(-1)}`, joao)).data.tasks;
+  assert.ok(!antes.some((x) => x.taskId === t.data.id), 'não aparece antes da data de início');
+});
+
+test('produção cozinha é um setor próprio', async () => {
+  const pedro = (await call('POST', '/api/admin/users', lojaAdmin, {
+    username: 'pedro', name: 'Pedro Produção', password: 'pedro123', role: 'user', sectors: ['producao'],
+  })).status;
+  assert.equal(pedro, 201);
+  const pedroToken = (await call('POST', '/api/login', null, { company: 'loja', username: 'pedro', password: 'pedro123' })).data.token;
+  const made = await call('POST', '/api/admin/items', lojaAdmin, {
+    sector: 'producao', kind: 'estoque', name: 'Massa de pizza pronta', group: 'Produção', days: [0, 1, 2, 3, 4, 5, 6],
+  });
+  assert.equal(made.status, 201);
+  const pc = (await call('GET', `/api/checklist?date=${todayISO()}`, pedroToken)).data;
+  assert.ok(pc.items.some((i) => i.name === 'Massa de pizza pronta'));
+  assert.ok(pc.items.every((i) => i.sector === 'producao'));
+  assert.deepEqual(pc.sectors.map((s) => s.key), ['producao']);
+});
+
+test('solicitação enviada: checklist limpo; nova marcação no mesmo dia só depois da compra', async () => {
+  const today = todayISO();
+  // Usa um item ainda não comprado e sem marcação (o item do teste anterior já foi comprado)
+  const jc = (await call('GET', `/api/checklist?date=${today}`, joao)).data;
+  const alvo = jc.items.find((i) => i.kind === 'estoque' && !i.personal && i.status === null && i.id !== itemComprado.id);
+  assert.ok(alvo, 'há um item livre para o teste');
+  const itemOf = async () => (await call('GET', `/api/checklist?date=${today}`, joao)).data.items.find((i) => i.id === alvo.id);
+  const naLista = async () => (await call('GET', '/api/purchases', joao)).data.purchases.some((x) => x.itemId === alvo.id);
+
+  assert.equal((await call('PUT', '/api/checks', joao, { itemId: alvo.id, date: today, status: 'comprar', qty: '5' })).status, 200);
+  assert.equal((await itemOf()).status, 'comprar', 'marcado como rascunho');
+  assert.equal((await call('POST', '/api/requests/confirm', joao, {})).status, 200);
+  const enviado = (await call('GET', `/api/checklist?date=${today}`, joao)).data.items.find((i) => i.id === alvo.id);
+  assert.equal(enviado.status, 'comprar', 'depois de enviada, o checklist mostra o pedido para a baixa');
+  assert.equal(enviado.confirmed, true);
+  assert.ok(enviado.checkId, 'traz o id do pedido para dar baixa ou recusar');
+  assert.ok(await naLista(), 'o supervisor continua vendo o pedido');
+  assert.equal((await call('POST', '/api/requests/confirm', joao, {})).status, 400, 'nada novo para confirmar');
+  assert.equal((await call('PUT', '/api/checks', joao, { itemId: alvo.id, date: today, status: 'comprar', qty: '6' })).status, 409, 'não sobrescreve o pedido enviado');
+  assert.equal((await call('PUT', '/api/checks', joao, { itemId: alvo.id, date: today, status: 'tem' })).status, 409);
+  assert.ok(await naLista(), 'o pedido enviado continua na lista');
+
+  // Depois que a compra é dada, o mesmo item pode ser pedido de novo no mesmo dia
+  const p = (await call('GET', '/api/purchases', joao)).data.purchases.find((x) => x.itemId === alvo.id);
+  assert.equal((await call('POST', `/api/purchases/${p.checkId}`, joao, { bought: true })).status, 200);
+  assert.equal((await call('PUT', '/api/checks', joao, { itemId: alvo.id, date: today, status: 'comprar', qty: '2' })).status, 200);
+  assert.equal((await itemOf()).status, 'comprar', 'nova solicitação aparece como rascunho');
+  assert.equal((await call('POST', '/api/requests/confirm', joao, {})).status, 200);
+  assert.ok(await naLista(), 'nova solicitação chega ao supervisor');
+});
+
+test('excluir tarefa: some para todos e o histórico vai junto; funcionário não exclui', async () => {
+  const t = await call('POST', '/api/admin/tasks', lojaAdmin, {
+    title: 'Tarefa lançada errada', assignedUserId: joaoUserId, startDate: todayISO(), recurrence: 'none',
+  });
+  assert.equal(t.status, 201);
+  assert.equal((await call('PUT', `/api/tasks/${t.data.id}/occurrence`, joao, { date: todayISO(), status: 'feito' })).status, 200);
+
+  assert.equal((await call('DELETE', `/api/admin/tasks/${t.data.id}`, joao)).status, 403, 'funcionário não exclui');
+  assert.equal((await call('DELETE', `/api/admin/tasks/${t.data.id}`, lojaAdmin)).status, 200);
+
+  const lista = (await call('GET', '/api/admin/tasks', lojaAdmin)).data.tasks;
+  assert.ok(!lista.some((x) => x.id === t.data.id), 'sumiu da lista');
+  assert.ok(!(await call('GET', '/api/tasks/mine', joao)).data.tasks.some((x) => x.taskId === t.data.id), 'sumiu do dia');
+  assert.equal((await call('DELETE', `/api/admin/tasks/${t.data.id}`, lojaAdmin)).status, 404, 'segunda exclusão não existe');
+
+  const logs = (await call('GET', '/api/admin/logs?limit=500', lojaAdmin)).data.logs.map((l) => l.action);
+  assert.ok(logs.includes('tarefa_excluida'));
+});
+
+test('tela de entrada: lista pública só com nome e código das empresas ativas', async () => {
+  const r = await call('GET', '/api/companies', null);
+  assert.equal(r.status, 200);
+  const slugs = r.data.companies.map((c) => c.slug);
+  assert.ok(slugs.includes('loja'));
+  assert.ok(r.data.companies.every((c) => Object.keys(c).sort().join(',') === 'name,slug'), 'não expõe mais nada');
+});
+
+test('retorno das compras: o setor vê o que foi comprado e o que ficou pendente', async () => {
+  const today = todayISO();
+  const jc = (await call('GET', `/api/checklist?date=${today}`, joao)).data;
+  const emPedido = (await call('GET', '/api/purchases', joao)).data.purchases.map((x) => x.itemId);
+  const item = jc.items.find((i) => i.kind === 'estoque' && !i.personal && i.status === null && !emPedido.includes(i.id));
+  assert.ok(item, 'há um item livre');
+  assert.equal((await call('PUT', '/api/checks', joao, { itemId: item.id, date: today, status: 'comprar', qty: '4' })).status, 200);
+  assert.equal((await call('POST', '/api/requests/confirm', joao, {})).status, 200);
+
+  const pend = (await call('GET', '/api/requests/feedback', joao)).data;
+  assert.ok(pend.pending.some((x) => x.name === item.name), 'aparece como pendente');
+  assert.ok(!pend.bought.some((x) => x.name === item.name));
+
+  // Recepção não vê pedidos da cozinha
+  const recep = (await call('GET', '/api/requests/feedback', liaToken)).data;
+  assert.ok(!recep.pending.some((x) => x.name === item.name), 'setor de outro departamento não vê');
+
+  // Supervisor dá a baixa: o retorno passa a mostrar como comprado
+  const p = (await call('GET', '/api/purchases', joao)).data.purchases.find((x) => x.name === item.name);
+  assert.equal((await call('POST', `/api/purchases/${p.checkId}`, joao, { bought: true })).status, 200);
+  const done = (await call('GET', '/api/requests/feedback', joao)).data;
+  const comprado = done.bought.find((x) => x.name === item.name);
+  assert.ok(comprado, 'aparece como comprado');
+  assert.equal(comprado.boughtBy, 'João Cozinha');
+  assert.ok(!done.pending.some((x) => x.name === item.name));
+});
+
+test('câmara fria: administrador corrige temperatura de dia anterior; funcionário não; dia futuro não', async () => {
+  const dias = (n) => new Date(Date.now() + n * 864e5).toISOString().slice(0, 10);
+  const passado = dias(-3);
+  const futuro = dias(5);
+
+  const admin = await call('POST', '/api/camara/temperatura', lojaAdmin, { period: 'almoco', date: passado, temp: -9, note: 'esquecida' });
+  assert.equal(admin.status, 200);
+  const lido = (await call('GET', `/api/camara/hoje?date=${passado}`, lojaAdmin)).data;
+  assert.equal(lido.date, passado);
+  assert.equal(lido.slots.find((s) => s.period === 'almoco').record.temp, -9);
+
+  assert.equal((await call('POST', '/api/camara/temperatura', joao, { period: 'noite', date: passado, temp: -9 })).status, 403);
+  assert.equal((await call('POST', '/api/camara/temperatura', lojaAdmin, { period: 'noite', date: futuro, temp: -9 })).status, 400);
+});
+
+test('presença: marca falta (combinou de vir e não veio) com motivo, aparece no relatório', async () => {
+  const dia = new Date(Date.now() - 2 * 864e5).toISOString().slice(0, 10);
+  const marca = await call('PUT', '/api/admin/presenca', lojaAdmin, { date: dia, personType: 'funcionario', personId: joaoUserId, status: 'falta', note: 'não avisou' });
+  assert.equal(marca.status, 200);
+  const dia1 = (await call('GET', `/api/admin/presenca?date=${dia}`, lojaAdmin)).data;
+  const linha = dia1.employees.find((e) => e.id === joaoUserId);
+  assert.equal(linha.status, 'falta');
+  assert.equal(linha.note, 'não avisou');
+  const rel = (await call('GET', `/api/admin/presenca/relatorio?from=${dia}&to=${dia}`, lojaAdmin)).data;
+  assert.ok(rel.absences.some((a) => a.type === 'funcionario' && a.name === 'João Cozinha' && a.note === 'não avisou'));
+  assert.equal((await call('PUT', '/api/admin/presenca', lojaAdmin, { date: dia, personType: 'funcionario', personId: joaoUserId, status: 'xpto' })).status, 400);
+  // Desmarcar volta a não ter marcação
+  await call('PUT', '/api/admin/presenca', lojaAdmin, { date: dia, personType: 'funcionario', personId: joaoUserId, status: null });
+});
+
+test('hierarquia: administrador libera cada permissão do supervisor; funcionário fica restrito', async () => {
+  const cria = await call('POST', '/api/admin/users', lojaAdmin, {
+    username: 'sup.parcial', name: 'Supervisor Parcial', password: 'senha123', role: 'supervisor', sectors: ['cozinha'], perms: ['relatorios'],
+  });
+  assert.equal(cria.status, 201);
+  const sup = (await call('POST', '/api/login', null, { company: 'loja', username: 'sup.parcial', password: 'senha123' })).data;
+  const token = sup.token;
+  assert.deepEqual(sup.user.perms, ['relatorios'], 'perms devolvidas no login');
+
+  assert.equal((await call('GET', '/api/reports', token)).status, 200, 'tem relatórios');
+  assert.equal((await call('GET', '/api/reports', token)).data.tasks.notDone, null, 'não realizadas só com a permissão');
+  assert.equal((await call('POST', '/api/admin/items', token, { sector: 'cozinha', kind: 'estoque', name: 'Teste perm', days: [0], unit: 'unidade', cost: 1 })).status, 403, 'sem permissão de itens');
+  assert.equal((await call('GET', '/api/camara/alertas', token)).status, 403, 'sem permissão de câmara');
+  assert.equal((await call('GET', '/api/admin/presenca?date=' + new Date().toISOString().slice(0, 10), token)).status, 403, 'sem permissão de presença');
+
+  // Administrador libera "itens" e tira "relatórios"
+  const id = (await call('GET', '/api/admin/users', lojaAdmin)).data.users.find((u) => u.username === 'sup.parcial').id;
+  const edita = await call('PUT', `/api/admin/users/${id}`, lojaAdmin, {
+    name: 'Supervisor Parcial', role: 'supervisor', sectors: ['cozinha'], perms: ['itens'], active: true,
+  });
+  assert.equal(edita.status, 200);
+  assert.equal((await call('POST', '/api/admin/items', token, { sector: 'cozinha', kind: 'estoque', name: 'Teste perm', days: [0], unit: 'unidade', cost: 1 })).status, 201, 'agora pode cadastrar item');
+  assert.equal((await call('GET', '/api/reports', token)).status, 403, 'relatórios foram retirados');
+  const me = (await call('GET', '/api/me', token)).data.user;
+  assert.deepEqual(me.perms, ['itens']);
+
+  // Administrador tem tudo, sem lista de permissões; funcionário não tem nenhuma
+  assert.equal((await call('GET', '/api/reports', lojaAdmin)).status, 200);
+  assert.equal((await call('GET', '/api/reports', joao)).status, 403, 'funcionário não vê relatórios');
+});
+
+test('relatório de tarefas: período próprio e filtro feitas / pendentes', async () => {
+  const hoje = new Date().toISOString().slice(0, 10);
+  const ini = `${hoje.slice(0, 8)}01`;
+  const url = (f) => `/api/reports/tarefas?from=${ini}&to=${hoje}&filter=${f}`;
+  const todas = (await call('GET', url('todas'), lojaAdmin)).data.tasks;
+  const feitas = (await call('GET', url('feitas'), lojaAdmin)).data.tasks;
+  const pend = (await call('GET', url('pendentes'), lojaAdmin)).data.tasks;
+  assert.ok(feitas.every((t) => t.status === 'feito'), 'feitas só traz feitas');
+  assert.ok(pend.every((t) => t.status !== 'feito' && t.date <= hoje), 'pendentes: não feitas até hoje');
+  assert.ok(todas.every((t) => t.date >= ini && t.date <= hoje), 'respeita o período');
+  assert.ok(feitas.length + pend.length <= todas.length);
+  assert.equal((await call('GET', `/api/reports/tarefas?from=${hoje}&to=${ini}`, lojaAdmin)).status, 400, 'início depois do fim');
+  assert.equal((await call('GET', url('todas'), joao)).status, 403, 'funcionário não vê relatórios');
+});
+
+test('compras: descartar pedido tira da lista sem marcar como comprado', async () => {
+  const hoje = todayISO();
+  const novo = await call('POST', '/api/admin/items', lojaAdmin, {
+    sector: 'cozinha', kind: 'estoque', name: 'Item para descartar (teste)', group: '', minimum: '', days: [], assignedUserId: joaoUserId,
+  });
+  assert.equal(novo.status, 201);
+  const itemId = (await call('GET', '/api/admin/items', lojaAdmin)).data.items.find((i) => i.name === 'Item para descartar (teste)').id;
+  assert.equal((await call('PUT', '/api/checks', joao, { itemId, date: hoje, status: 'comprar' })).status, 200);
+  assert.equal((await call('POST', '/api/requests/confirm', joao, {})).status, 200);
+  const pedido = (await call('GET', '/api/purchases', lojaAdmin)).data.purchases.find((p) => p.itemId === itemId);
+  assert.ok(pedido);
+
+  assert.equal((await call('DELETE', `/api/purchases/${pedido.checkId}`, lojaAdmin)).status, 200);
+  assert.ok(!(await call('GET', '/api/purchases', lojaAdmin)).data.purchases.some((p) => p.itemId === itemId));
+  assert.ok(!(await call('GET', '/api/purchases/bought', lojaAdmin)).data.bought.some((p) => p.itemId === itemId), 'descartado não vai para comprados');
+});
+
+test('compras: categoria do item, lista com categoria, "já comprado" e desfazer', async () => {
+  const hoje = todayISO();
+  const novo = await call('POST', '/api/admin/items', lojaAdmin, {
+    sector: 'cozinha', kind: 'estoque', name: 'Refrigerante teste (categoria)', group: '', minimum: '', days: [], assignedUserId: joaoUserId, category: 'bebidas',
+  });
+  assert.equal(novo.status, 201, JSON.stringify(novo.data));
+  const invalida = await call('POST', '/api/admin/items', lojaAdmin, {
+    sector: 'cozinha', kind: 'estoque', name: 'x', category: 'inexistente',
+  });
+  assert.equal(invalida.status, 400);
+
+  const admin = (await call('GET', '/api/admin/items', lojaAdmin)).data;
+  assert.ok(admin.categories.some((c) => c.key === 'bebidas' && c.via === 'entrega'));
+  const itemId = admin.items.find((i) => i.name === 'Refrigerante teste (categoria)').id;
+
+  assert.equal((await call('PUT', '/api/checks', joao, { itemId, date: hoje, status: 'comprar', qty: '2 caixas' })).status, 200);
+  assert.equal((await call('POST', '/api/requests/confirm', joao, {})).status, 200);
+
+  const lista = (await call('GET', '/api/purchases', lojaAdmin)).data;
+  const pedido = lista.purchases.find((p) => p.itemId === itemId);
+  assert.ok(pedido, 'pedido aparece na lista de compras');
+  assert.equal(pedido.category, 'bebidas');
+  assert.ok(lista.categories.length >= 5, 'lista traz as categorias para montar o WhatsApp');
+
+  const baixa = await call('POST', `/api/purchases/${pedido.checkId}`, joao, { bought: true });
+  assert.equal(baixa.status, 200);
+  assert.ok(!(await call('GET', '/api/purchases', lojaAdmin)).data.purchases.some((p) => p.itemId === itemId), 'some da lista ao comprar');
+
+  const comprados = (await call('GET', '/api/purchases/bought', lojaAdmin)).data.bought;
+  const feito = comprados.find((p) => p.itemId === itemId);
+  assert.ok(feito, 'aparece em Já comprado');
+  assert.equal(feito.boughtBy, 'João Cozinha');
+
+  assert.equal((await call('POST', `/api/purchases/${pedido.checkId}`, joao, { bought: false })).status, 200);
+  assert.ok((await call('GET', '/api/purchases', lojaAdmin)).data.purchases.some((p) => p.itemId === itemId), 'desfazer devolve à lista');
+  assert.ok(!(await call('GET', '/api/purchases/bought', lojaAdmin)).data.bought.some((p) => p.itemId === itemId));
+});
+
+test('frequência: diário sempre, semanal só nos dias marcados, mensal só no dia do mês', async () => {
+  const hoje = todayISO();
+  const dowIdx = (new Date(`${hoje}T12:00:00`).getDay() + 6) % 7; // 0 = Seg
+  const dom = Number(hoje.slice(8, 10));
+  const base = { sector: 'cozinha', kind: 'estoque', group: '', minimum: '', assignedUserId: null };
+  const diario = await call('POST', '/api/admin/items', lojaAdmin, { ...base, name: 'Freq diária teste', frequency: 'diaria' });
+  const semanaOutro = await call('POST', '/api/admin/items', lojaAdmin, { ...base, name: 'Freq semanal outro dia', frequency: 'semanal', days: [(dowIdx + 1) % 7] });
+  const semanaHoje = await call('POST', '/api/admin/items', lojaAdmin, { ...base, name: 'Freq semanal hoje', frequency: 'semanal', days: [dowIdx] });
+  const mensalOutro = await call('POST', '/api/admin/items', lojaAdmin, { ...base, name: 'Freq mensal outro dia', frequency: 'mensal', monthDay: dom === 1 ? 2 : 1 });
+  const mensalHoje = await call('POST', '/api/admin/items', lojaAdmin, { ...base, name: 'Freq mensal hoje', frequency: 'mensal', monthDay: dom });
+  for (const r of [diario, semanaOutro, semanaHoje, mensalOutro, mensalHoje]) assert.equal(r.status, 201, JSON.stringify(r.data));
+
+  const names = (await call('GET', `/api/checklist?date=${hoje}`, lojaAdmin)).data.items.map((i) => i.name);
+  assert.ok(names.includes('Freq diária teste'));
+  assert.ok(names.includes('Freq semanal hoje'));
+  assert.ok(names.includes('Freq mensal hoje'));
+  assert.ok(!names.includes('Freq semanal outro dia'));
+  assert.ok(!names.includes('Freq mensal outro dia'));
+
+  const semDias = await call('POST', '/api/admin/items', lojaAdmin, { ...base, name: 'x', frequency: 'semanal', days: [] });
+  assert.equal(semDias.status, 400);
+  const semDia = await call('POST', '/api/admin/items', lojaAdmin, { ...base, name: 'x', frequency: 'mensal' });
+  assert.equal(semDia.status, 400);
+});
+
+test('questionário: link público responde, só o administrador vê as respostas', async () => {
+  const criado = await call('POST', '/api/forms', lojaAdmin, {
+    title: 'Cadastro teste', intro: '',
+    questions: [
+      { label: 'Nome completo', type: 'texto', required: true },
+      { label: 'Dias disponíveis', type: 'dias', required: true },
+      { label: 'Observações', type: 'longo', required: false },
+    ],
+  });
+  assert.equal(criado.status, 201, JSON.stringify(criado.data));
+  const token = criado.data.token;
+
+  const publico = await call('GET', `/api/public/forms/${token}`, null);
+  assert.equal(publico.status, 200);
+  assert.equal(publico.data.questions.length, 3);
+  assert.ok(!JSON.stringify(publico.data).includes('"token"'), 'a página pública não expõe dados internos');
+
+  assert.equal((await call('GET', '/api/public/forms/naoexiste', null)).status, 404);
+  assert.equal((await call('POST', `/api/public/forms/${token}/responses`, null, { answers: { 0: '', 1: [] } })).status, 400, 'obrigatórias precisam de resposta');
+  assert.equal((await call('POST', `/api/public/forms/${token}/responses`, null, { answers: { 0: 'Maria', 1: ['Seg', 'Sex'], 2: 'Gosta de cozinhar' } })).status, 201);
+
+  const lista = (await call('GET', '/api/forms', lojaAdmin)).data.forms;
+  const meu = lista.find((f) => f.token === token);
+  assert.equal(meu.responses, 1);
+  const respostas = (await call('GET', `/api/forms/${meu.id}/responses`, lojaAdmin)).data.responses;
+  assert.equal(respostas[0].answers[0].label, 'Nome completo');
+  assert.equal(respostas[0].answers[0].value, 'Maria');
+  assert.equal(respostas[0].answers[1].value, 'Seg, Sex');
+
+  assert.equal((await call('GET', '/api/forms', joao)).status, 403, 'funcionário não vê os questionários');
+  assert.equal((await call('GET', `/api/forms/${meu.id}/responses`, joao)).status, 403);
+
+  assert.equal((await call('PUT', `/api/forms/${meu.id}`, lojaAdmin, { title: 'Cadastro teste', questions: [{ label: 'Nome', type: 'texto', required: true }], active: false })).status, 200);
+  assert.equal((await call('GET', `/api/public/forms/${token}`, null)).status, 404, 'desativado não aceita mais respostas');
+
+  const apagar = await call('DELETE', `/api/forms/${meu.id}/responses/${respostas[0].id}`, lojaAdmin);
+  assert.equal(apagar.status, 200);
+});
+
+test('integração: chave com escopo lança pedido, dá baixa e é revogável', async () => {
+  const hoje = todayISO();
+  assert.equal((await call('POST', '/api/integrations', joao, { name: 'Teste', scopes: ['compras'] })).status, 403, 'funcionário não cria chave');
+  const criada = await call('POST', '/api/integrations', lojaAdmin, { name: 'Integração teste', scopes: ['compras'] });
+  assert.equal(criada.status, 201);
+  const chave = criada.data.token;
+  assert.ok(chave.startsWith('ak_'));
+  const lista = (await call('GET', '/api/integrations', lojaAdmin)).data.integrations;
+  assert.ok(lista.some((i) => i.name === 'Integração teste' && i.scopes.join() === 'compras'), 'lista não mostra o token, só o nome e as áreas');
+  assert.ok(!JSON.stringify(lista).includes(chave));
+
+  const semChave = await fetch(`${base}/api/v1/compras`);
+  assert.equal(semChave.status, 401);
+  const comChaveErrada = await call('GET', '/api/v1/compras', null);
+  assert.equal(comChaveErrada.status, 401);
+
+  const compras = await call('GET', '/api/v1/compras', null);
+  assert.equal(compras.status, 401);
+  const comChave = await fetch(`${base}/api/v1/compras`, { headers: { 'X-Api-Key': chave } });
+  assert.equal(comChave.status, 200);
+  const semEscopo = await fetch(`${base}/api/v1/checklist`, { headers: { 'X-Api-Key': chave } });
+  assert.equal(semEscopo.status, 403, 'chave de compras não lê o checklist');
+
+  const item = await call('POST', '/api/admin/items', lojaAdmin, {
+    sector: 'cozinha', kind: 'estoque', name: 'Açúcar teste integração', group: '', minimum: '', days: [], assignedUserId: null, category: 'mercado',
+  });
+  assert.equal(item.status, 201);
+  const post = (body) => fetch(`${base}/api/v1/compras/pedidos`, {
+    method: 'POST', headers: { 'X-Api-Key': chave, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const lanca = await post({ item: 'açúcar TESTE integração', quantidade: '5 kg' });
+  assert.equal(lanca.status, 201, await lanca.text());
+  assert.equal((await post({ item: 'Açúcar teste integração' })).status, 409, 'não duplica pedido já enviado');
+  assert.equal((await post({ item: 'Item que não existe' })).status, 404);
+
+  const pedido = (await call('GET', '/api/purchases', lojaAdmin)).data.purchases.find((p) => p.name === 'Açúcar teste integração');
+  assert.ok(pedido, 'pedido lançado pela integração aparece para o administrador');
+  assert.equal(pedido.qty, '5 kg');
+
+  const baixa = await fetch(`${base}/api/v1/compras/${pedido.checkId}/comprado`, { method: 'POST', headers: { 'X-Api-Key': chave } });
+  assert.equal(baixa.status, 200);
+  assert.ok(!(await call('GET', '/api/purchases', lojaAdmin)).data.purchases.some((p) => p.name === 'Açúcar teste integração'));
+
+  const log = (await call('GET', '/api/admin/logs', lojaAdmin)).data;
+  const linhas = JSON.stringify(log);
+  assert.ok(linhas.includes('muse:Integração teste'), 'ações da integração ficam nos registros com o nome da chave');
+
+  const revoga = await call('DELETE', `/api/integrations/${lista.find((i) => i.name === 'Integração teste').id}`, lojaAdmin);
+  assert.equal(revoga.status, 200);
+  const depois = await fetch(`${base}/api/v1/compras`, { headers: { 'X-Api-Key': chave } });
+  assert.equal(depois.status, 401, 'chave revogada não entra mais');
+
+  // checklist: escopo próprio
+  const chk = (await call('POST', '/api/integrations', lojaAdmin, { name: 'Checklist teste', scopes: ['checklist'] })).data.token;
+  const marca = await fetch(`${base}/api/v1/checklist`, {
+    method: 'PUT', headers: { 'X-Api-Key': chk, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ item: 'Açúcar teste integração', data: hoje, marcacao: 'tem' }),
+  });
+  assert.equal(marca.status, 200, await marca.text());
+  const ver = await fetch(`${base}/api/v1/checklist?data=${hoje}`, { headers: { 'X-Api-Key': chk } });
+  const itens = (await ver.json()).itens;
+  assert.equal(itens.find((i) => i.nome === 'Açúcar teste integração').marcacao, 'tem');
+});
+
+test('integração: presença leitura e marcação pelo nome, e criação de tarefa, cada uma pela sua área', async () => {
+  const hoje = todayISO();
+  const criada = await call('POST', '/api/integrations', lojaAdmin, { name: 'Integração presença', scopes: ['presenca', 'tarefas'] });
+  const chave = criada.data.token;
+  const req = (path, opts = {}) => fetch(`${base}${path}`, {
+    ...opts, headers: { 'X-Api-Key': chave, 'Content-Type': 'application/json', ...(opts.headers || {}) },
+  });
+  assert.equal((await req('/api/v1/presenca')).status, 200);
+  assert.equal((await req(`/api/v1/presenca?de=${hoje}&ate=${hoje}`)).status, 200);
+  assert.equal((await req(`/api/v1/presenca?de=${hoje}&ate=2020-01-01`)).status, 400, 'período invertido');
+  assert.equal((await req(`/api/v1/presenca?de=2020-01-01&ate=2020-03-01`)).status, 400, 'período longo demais');
+  // Marcar presença pelo nome (sem acento/caixa), sem inventar horário
+  const marcou = await req('/api/v1/presenca', { method: 'POST', body: JSON.stringify({ data: hoje, nomes: ['joao cozinha'], observacao: 'administração informou que veio trabalhar' }) });
+  assert.equal(marcou.status, 201, await marcou.text());
+  const deNovo = await (await req('/api/v1/presenca', { method: 'POST', body: JSON.stringify({ data: hoje, nomes: ['João Cozinha'] }) })).json();
+  assert.equal(deNovo.marcados[0].jaMarcado, true, 'quem já está presente não é alterado');
+  const comHorario = await (await req('/api/v1/presenca', { method: 'POST', body: JSON.stringify({ data: hoje, nomes: ['João Cozinha'], entrada: '10:30', saida: '15:00' }) })).json();
+  assert.equal(comHorario.marcados[0].entrada, '10:30');
+  assert.equal(comHorario.marcados[0].saida, '15:00');
+  const leitura = await (await req(`/api/v1/presenca?de=${hoje}&ate=${hoje}`)).json();
+  const linhaJoao = leitura.registros.find((r) => r.nome === 'João Cozinha');
+  assert.equal(linhaJoao.situacao, 'presente');
+  assert.equal(linhaJoao.entrada, '10:30');
+  assert.equal((await req('/api/v1/presenca', { method: 'POST', body: JSON.stringify({ data: hoje, nomes: ['Ninguém Aqui'] }) })).status, 404, 'nome fora do cadastro não marca');
+  assert.equal((await req('/api/v1/presenca', { method: 'POST', body: JSON.stringify({ data: '2999-01-01', nomes: ['João Cozinha'] }) })).status, 400, 'data futura não marca');
+  assert.equal((await req('/api/v1/compras')).status, 403, 'sem escopo de compras');
+  assert.equal((await req('/api/v1/checklist')).status, 403, 'sem escopo de checklist');
+
+  const t = await req('/api/v1/tarefas', { method: 'POST', body: JSON.stringify({ titulo: 'Limpar câmara (integração)', setor: 'cozinha', data: hoje }) });
+  assert.equal(t.status, 201, await t.text());
+  const lista = (await call('GET', '/api/admin/tasks', lojaAdmin)).data;
+  assert.ok(JSON.stringify(lista).includes('Limpar câmara (integração)'), 'tarefa criada pela integração aparece na Gestão');
+  const nomeErrado = await req('/api/v1/tarefas', { method: 'POST', body: JSON.stringify({ titulo: 'X', responsavel: 'Ninguém Aqui', data: hoje }) });
+  assert.equal(nomeErrado.status, 404);
+  const semTitulo = await req('/api/v1/tarefas', { method: 'POST', body: JSON.stringify({ setor: 'cozinha', data: hoje }) });
+  assert.equal(semTitulo.status, 400);
+});
+
+test('Meu dia: administrador vê só o que é dele; tarefa de outro funcionário fica na Gestão', async () => {
+  const hoje = todayISO();
+  const criada = await call('POST', '/api/admin/tasks', lojaAdmin, { title: 'Só do João (teste meu dia)', startDate: hoje, recurrence: 'none', assignedUserId: joaoUserId });
+  assert.equal(criada.status, 201);
+  const meuDiaAdmin = (await call('GET', `/api/tasks/mine?date=${hoje}`, lojaAdmin)).data.tasks;
+  assert.ok(!meuDiaAdmin.some((t) => t.title === 'Só do João (teste meu dia)'), 'admin não vê no Meu dia a tarefa de outra pessoa');
+  const meuDiaJoao = (await call('GET', `/api/tasks/mine?date=${hoje}`, joao)).data.tasks;
+  assert.ok(meuDiaJoao.some((t) => t.title === 'Só do João (teste meu dia)'), 'o funcionário vê a própria tarefa');
+  const gestao = (await call('GET', `/api/tasks/board?date=${hoje}`, lojaAdmin)).data.tasks;
+  assert.ok(gestao.some((t) => t.title === 'Só do João (teste meu dia)' && t.assignedName), 'a Gestão mostra para quem foi');
+});
+
+test('bom dia: um versículo e mensagem por dia, diferente do dia anterior; sem referências repetidas', async () => {
+  const { VERSICULOS } = require('../server/versiculos');
+  const refs = VERSICULOS.map((v) => `${v[0]} ${v[1]}:${v[2]}`);
+  assert.equal(new Set(refs).size, refs.length, 'sem versículo repetido no banco');
+  assert.ok(VERSICULOS.every((v) => v[3] && v[4]), 'todo versículo tem texto e mensagem');
+
+  const hoje = new Date().toISOString().slice(0, 10);
+  const ontem = new Date(Date.now() - 864e5).toISOString().slice(0, 10);
+  const a = (await call('GET', `/api/bom-dia?date=${hoje}`, joao)).data;
+  const b = (await call('GET', `/api/bom-dia?date=${ontem}`, joao)).data;
+  assert.ok(a.ref && a.livro && a.capitulo && a.texto && a.mensagem, 'traz livro, capítulo, texto e mensagem');
+  assert.notEqual(a.ref, b.ref, 'dia seguido tem versículo diferente');
+});
+
+test('aba Sobre: administrador vê versão e histórico; demais usuários não', async () => {
+  const r = await call('GET', '/api/about', lojaAdmin);
+  assert.equal(r.status, 200);
+  assert.equal(r.data.version, require('../package.json').version);
+  assert.ok(r.data.changelog.length > 0);
+  assert.ok(r.data.changelog.every((e) => e.date && e.time && e.version && Array.isArray(e.changes)));
+  assert.equal((await call('GET', '/api/about', joao)).status, 403);
+  assert.equal((await call('GET', '/api/companies', null)).data.version, require('../package.json').version);
+});
+
+test('fichas técnicas: criar, ver o estoque de hoje, mandar produzir, editar e excluir', async () => {
+  const ativos = (await call('GET', '/api/admin/items', lojaAdmin)).data.items.filter((i) => i.active);
+  const [a, b] = ativos;
+  const bad = await call('POST', '/api/admin/fichas', lojaAdmin, { name: 'Prato', ingredients: [{ itemId: 'nao-existe', quantity: '1' }] });
+  assert.equal(bad.status, 400);
+  assert.equal((await call('POST', '/api/admin/fichas', joao, { name: 'Prato', ingredients: [{ itemId: a.id }] })).status, 403, 'funcionário não cria ficha');
+
+  const created = await call('POST', '/api/admin/fichas', lojaAdmin, {
+    name: 'Prato de teste', yieldText: '10 litros', notes: 'Ferver por 2 horas',
+    ingredients: [{ itemId: a.id, quantity: '2 kg' }, { itemId: b.id, quantity: '1 maço' }],
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.data));
+  const fichaId = created.data.id;
+
+  const lista = (await call('GET', '/api/fichas', joao)).data;
+  const ficha = lista.products.find((p) => p.id === fichaId);
+  assert.ok(ficha, 'funcionário vê a ficha');
+  assert.equal(ficha.ingredients.length, 2);
+  assert.equal(ficha.ingredients[0].quantity, '2 kg');
+  assert.ok('status' in ficha.ingredients[0]);
+
+  // Mandar a produção fazer: vira tarefa de hoje para o setor de Produção
+  const prod = await call('POST', `/api/fichas/${fichaId}/produzir`, lojaAdmin, { urgent: true });
+  assert.equal(prod.status, 201);
+  const tarefas = (await call('GET', '/api/admin/tasks', lojaAdmin)).data.tasks;
+  const tarefa = tarefas.find((t) => t.title === 'Produzir: Prato de teste');
+  assert.ok(tarefa, 'tarefa criada');
+  assert.equal(tarefa.sector, 'producao');
+  assert.equal(tarefa.urgent, true);
+
+  // Editar: troca a lista de ingredientes
+  assert.equal((await call('PUT', `/api/admin/fichas/${fichaId}`, lojaAdmin, {
+    name: 'Prato de teste', yieldText: '12 litros', ingredients: [{ itemId: b.id, quantity: '2 maços' }],
+  })).status, 200);
+  const editada = (await call('GET', '/api/fichas', joao)).data.products.find((p) => p.id === fichaId);
+  assert.equal(editada.ingredients.length, 1);
+  assert.equal(editada.yieldText, '12 litros');
+
+  // Item do setor Produção aparece para escolher como ingrediente, como os demais setores
+  const producao = await call('POST', '/api/admin/items', lojaAdmin, {
+    sector: 'producao', kind: 'estoque', name: 'Carne de peito para prato', group: 'Produção', days: [],
+  });
+  assert.equal(producao.status, 201);
+  const opcoes = (await call('GET', '/api/fichas', lojaAdmin)).data.items;
+  assert.ok(opcoes.some((i) => i.name === 'Carne de peito para prato' && i.sector === 'producao'), 'produção aparece nas opções');
+  assert.ok(opcoes.some((i) => i.sector === 'cozinha'), 'cozinha continua aparecendo');
+
+  // Excluir a ficha
+  assert.equal((await call('DELETE', `/api/admin/fichas/${fichaId}`, lojaAdmin)).status, 200);
+  assert.ok(!(await call('GET', '/api/fichas', joao)).data.products.some((p) => p.id === fichaId));
+});
+
+test('catálogo de tarefas: mesmo nome (sem diferenciar maiúsculas) não é cadastrado de novo', async () => {
+  const base = { assignedUserId: joaoUserId, startDate: todayISO(), recurrence: 'none' };
+  assert.equal((await call('POST', '/api/admin/tasks', lojaAdmin, { ...base, title: 'Limpar a caixa de gordura' })).status, 201);
+  assert.equal((await call('POST', '/api/admin/tasks', lojaAdmin, { ...base, title: 'LIMPAR A CAIXA DE GORDURA' })).status, 201);
+  const tipos = (await call('GET', '/api/admin/task-types', lojaAdmin)).data.types;
+  assert.equal(tipos.filter((t) => t.title.toLowerCase() === 'limpar a caixa de gordura').length, 1);
+});
+
+test('catálogo: tarefas já existentes entram no menu ao atualizar o banco, sem duplicar', async () => {
+  const antes = (await call('GET', '/api/admin/task-types', lojaAdmin)).data.types.length;
+  await pool.query('DELETE FROM task_types');
+  await migrate(pool);
+  await migrate(pool);
+  const depois = (await call('GET', '/api/admin/task-types', lojaAdmin)).data.types;
+  assert.equal(depois.length, antes, 'mesma quantidade, sem duplicar');
+  assert.ok(depois.some((t) => t.title === 'Conferir validade dos extintores'));
+});
+
+test('avisos: aparece ao entrar, só para quem deve, e só some depois de "Li e estou ciente"', async () => {
+  const aviso = await call('POST', '/api/admin/notices', lojaAdmin, {
+    title: 'Trocar o fornecedor de carne', body: 'A partir de amanhã a carne é do fornecedor novo.', sector: 'cozinha',
+  });
+  assert.equal(aviso.status, 201, JSON.stringify(aviso.data));
+  const id = aviso.data.id;
+
+  const joaoPend = (await call('GET', '/api/notices/pending', joao)).data.notices;
+  assert.ok(joaoPend.some((n) => n.id === id), 'cozinha vê o aviso');
+  const liaPend = (await call('GET', '/api/notices/pending', liaToken)).data.notices;
+  assert.ok(!liaPend.some((n) => n.id === id), 'recepção não vê aviso da cozinha');
+  assert.equal((await call('POST', `/api/notices/${id}/read`, liaToken, {})).status, 404);
+
+  assert.equal((await call('POST', `/api/notices/${id}/read`, joao, {})).status, 200);
+  assert.ok(!(await call('GET', '/api/notices/pending', joao)).data.notices.some((n) => n.id === id), 'sumiu depois de ciente');
+
+  const lista = (await call('GET', '/api/admin/notices', lojaAdmin)).data.notices.find((n) => n.id === id);
+  assert.ok(lista.read.some((r) => r.name === 'João Cozinha'), 'mostra quem leu');
+  assert.ok(!lista.pending.includes('João Cozinha'), 'quem leu não está pendente');
+  // Supervisor (que também atende a cozinha) ainda não leu: continua como pendente
+  assert.ok(lista.pending.includes('Carlos Supervisor'), 'supervisor da cozinha ainda está pendente');
+  assert.ok(!lista.pending.includes('Lia Recepção'), 'recepção não entra na lista de pendentes da cozinha');
+
+  // Aviso para todos: quem não leu aparece como pendente
+  const todos = await call('POST', '/api/admin/notices', lojaAdmin, { title: 'Reunião sexta', body: 'Reunião às 14h.' });
+  const pendTodos = (await call('GET', '/api/admin/notices', lojaAdmin)).data.notices.find((n) => n.id === todos.data.id);
+  assert.ok(pendTodos.pending.includes('Lia Recepção'), 'lia está pendente');
+
+  assert.equal((await call('GET', '/api/admin/notices', joao)).status, 403, 'funcionário não vê o painel de avisos');
+  assert.equal((await call('DELETE', `/api/admin/notices/${todos.data.id}`, lojaAdmin)).status, 200);
+  assert.equal((await call('POST', '/api/admin/notices', lojaAdmin, { title: '', body: 'x' })).status, 400);
+});
+
+test('avisos para uma pessoa: só ela vê e confirma', async () => {
+  const p = await call('POST', '/api/admin/notices', lojaAdmin, {
+    title: 'Passe na sala da gerência', body: 'Assunto particular.', userId: joaoUserId,
+  });
+  assert.equal(p.status, 201, JSON.stringify(p.data));
+  assert.ok((await call('GET', '/api/notices/pending', joao)).data.notices.some((n) => n.id === p.data.id));
+  assert.ok(!(await call('GET', '/api/notices/pending', liaToken)).data.notices.some((n) => n.id === p.data.id), 'outra pessoa não vê');
+  const admin = (await call('GET', '/api/admin/notices', lojaAdmin)).data.notices.find((n) => n.id === p.data.id);
+  assert.equal(admin.target, 'pessoa');
+  assert.equal(admin.targetName, 'João Cozinha');
+  assert.deepEqual(admin.pending, ['João Cozinha']);
+  assert.equal((await call('POST', `/api/notices/${p.data.id}/read`, liaToken, {})).status, 404);
+  assert.equal((await call('POST', `/api/notices/${p.data.id}/read`, joao, {})).status, 200);
+  assert.equal((await call('DELETE', `/api/admin/notices/${p.data.id}`, lojaAdmin)).status, 200);
+});
+
+test('cadastro do funcionário: endereço e celular (só números, com DDD)', async () => {
+  const r = await call('POST', '/api/admin/users', lojaAdmin, {
+    username: 'rita', name: 'Rita Cozinha', password: 'rita1234', role: 'user', sectors: ['cozinha'],
+    address: 'Rua das Flores, 100', phone: '(11) 91234-5678',
+  });
+  assert.equal(r.status, 201, JSON.stringify(r.data));
+  const u = (await call('GET', '/api/admin/users', lojaAdmin)).data.users.find((x) => x.username === 'rita');
+  assert.equal(u.phone, '11912345678');
+  assert.equal(u.address, 'Rua das Flores, 100');
+
+  assert.equal((await call('POST', '/api/admin/users', lojaAdmin, {
+    username: 'rita2', name: 'Outra', password: 'rita1234', role: 'user', phone: '123',
+  })).status, 400, 'celular incompleto é recusado');
+
+  assert.equal((await call('PUT', `/api/admin/users/${u.id}`, lojaAdmin, {
+    name: 'Rita Cozinha', role: 'user', sectors: ['cozinha'], canBuy: false, active: true,
+    address: 'Av. Central, 5', phone: '11999998888',
+  })).status, 200);
+  const editada = (await call('GET', '/api/admin/users', lojaAdmin)).data.users.find((x) => x.username === 'rita');
+  assert.equal(editada.address, 'Av. Central, 5');
+  assert.equal(editada.phone, '11999998888');
+});
+
+test('presença: só o administrador; freelancer com valor por dia; relatório; limpar marcação', async () => {
+  const hoje = todayISO();
+  // Só o administrador acessa
+  assert.equal((await call('GET', '/api/admin/presenca', joao)).status, 403, 'funcionário não vê');
+  assert.equal((await call('GET', '/api/admin/presenca', supervisorToken)).status, 403, 'supervisor não vê');
+
+  // Cadastro de freelancer
+  assert.equal((await call('POST', '/api/admin/freelancers', lojaAdmin, {
+    name: 'Freela Bom', phone: '11 98888-7777', address: 'Rua A, 10', defaultAmount: 150, notes: 'Ótimo na cozinha',
+  })).status, 201);
+  assert.equal((await call('POST', '/api/admin/freelancers', lojaAdmin, { name: 'X', phone: '12', defaultAmount: 1 })).status, 400, 'celular inválido');
+  const fl = (await call('GET', '/api/admin/freelancers', lojaAdmin)).data.freelancers.find((f) => f.name === 'Freela Bom');
+  assert.equal(fl.phone, '11988887777');
+
+  // Horário de trabalho: manhã (07:00 às 15:00) e horário inválido recusado
+  assert.equal((await call('POST', '/api/admin/freelancers', lojaAdmin, {
+    name: 'Freela Tarde', defaultAmount: 100, shiftIn: '16:00', shiftOut: '23:00',
+  })).status, 201);
+  assert.equal((await call('POST', '/api/admin/freelancers', lojaAdmin, {
+    name: 'Freela Errado', defaultAmount: 100, shiftIn: '25:00',
+  })).status, 400, 'horário inválido recusado');
+  const tarde = (await call('GET', '/api/admin/freelancers', lojaAdmin)).data.freelancers.find((f) => f.name === 'Freela Tarde');
+  assert.equal(tarde.shiftIn, '16:00');
+  assert.equal(tarde.shiftOut, '23:00');
+  const diaHor = (await call('PUT', '/api/admin/presenca', lojaAdmin, {
+    date: hoje, personType: 'freelancer', personId: tarde.id, status: 'presente', amount: 100,
+  }));
+  assert.equal(diaHor.status, 200);
+  const marcadoTarde = (await call('GET', `/api/admin/presenca?date=${hoje}`, lojaAdmin)).data.freelancers.find((x) => x.id === tarde.id);
+  assert.equal(marcadoTarde.timeIn, '16:00', 'sem horário no dia, usa o do cadastro');
+  assert.equal(marcadoTarde.timeOut, '23:00');
+
+  // Marca presença do freelancer com valor do dia (feriado) e do funcionário
+  const day = await call('PUT', '/api/admin/presenca', lojaAdmin, {
+    date: hoje, personType: 'freelancer', personId: fl.id, status: 'presente', amount: 220, note: 'feriado',
+  });
+  assert.equal(day.status, 200, JSON.stringify(day.data));
+  assert.equal((await call('PUT', '/api/admin/presenca', lojaAdmin, {
+    date: hoje, personType: 'funcionario', personId: joaoUserId, status: 'presente',
+  })).status, 200);
+  assert.equal((await call('PUT', '/api/admin/presenca', lojaAdmin, {
+    date: hoje, personType: 'freelancer', personId: fl.id, status: 'presente', amount: -5,
+  })).status, 400, 'valor negativo recusado');
+
+  const dia = (await call('GET', `/api/admin/presenca?date=${hoje}`, lojaAdmin)).data;
+  const f = dia.freelancers.find((x) => x.id === fl.id);
+  assert.equal(f.status, 'presente');
+  assert.equal(f.amount, 220);
+  assert.equal(f.note, 'feriado');
+  assert.equal(dia.employees.find((e) => e.id === joaoUserId).status, 'presente');
+
+  // Relatório do período: dias e total do freelancer
+  const rel = (await call('GET', `/api/admin/presenca/relatorio?from=${hoje}&to=${hoje}`, lojaAdmin)).data;
+  const rf = rel.freelancers.find((x) => x.name === 'Freela Bom');
+  assert.equal(rf.days, 1);
+  assert.equal(rf.total, 220);
+  assert.ok(rel.employees.some((e) => e.name === 'João Cozinha' && e.days === 1));
+  assert.equal((await call('GET', `/api/admin/presenca/relatorio?from=${hoje}&to=${shiftDays(-3)}`, lojaAdmin)).status, 400);
+
+  // Ausente e limpar marcação
+  assert.equal((await call('PUT', '/api/admin/presenca', lojaAdmin, {
+    date: hoje, personType: 'funcionario', personId: joaoUserId, status: 'ausente',
+  })).status, 200);
+  assert.equal((await call('GET', `/api/admin/presenca?date=${hoje}`, lojaAdmin)).data.employees.find((e) => e.id === joaoUserId).status, 'ausente');
+  assert.equal((await call('PUT', '/api/admin/presenca', lojaAdmin, {
+    date: hoje, personType: 'freelancer', personId: fl.id, status: null,
+  })).status, 200);
+  assert.equal((await call('GET', `/api/admin/presenca?date=${hoje}`, lojaAdmin)).data.freelancers.find((x) => x.id === fl.id).status, null);
+
+  // Desativar freelancer: some da lista do dia
+  assert.equal((await call('PUT', `/api/admin/freelancers/${fl.id}`, lojaAdmin, {
+    name: 'Freela Bom', phone: '11988887777', address: 'Rua A, 10', defaultAmount: 150, notes: '', active: false,
+  })).status, 200);
+  assert.ok(!(await call('GET', `/api/admin/presenca?date=${hoje}`, lojaAdmin)).data.freelancers.some((x) => x.id === fl.id));
+});
+
+test('entrada: depois de muitas senhas erradas, o login fica bloqueado por um tempo', async () => {
+  for (let i = 0; i < 8; i += 1) {
+    assert.equal((await call('POST', '/api/login', null, { company: 'loja', username: 'nao-existe', password: 'errada123' })).status, 401);
+  }
+  const bloqueado = await call('POST', '/api/login', null, { company: 'loja', username: 'nao-existe', password: 'errada123' });
+  assert.equal(bloqueado.status, 429);
+  // Outro usuário continua podendo entrar
+  assert.equal((await call('POST', '/api/login', null, { company: 'loja', username: 'maria', password: 'nova-maria1' })).status, 200);
+});
+
+test('backup: exporta todas as tabelas para arquivos', async () => {
+  const { runBackup } = require('../scripts/backup');
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'backup-teste-'));
+  const resumo = await runBackup(pool, dir);
+  assert.ok(resumo.users >= 1, 'tem usuários');
+  assert.ok(resumo.items >= 1, 'tem itens');
+  assert.ok(fs.existsSync(path.join(dir, 'users.json')));
+  assert.ok(fs.existsSync(path.join(dir, 'LEIA-ME.txt')));
+  const usuarios = JSON.parse(fs.readFileSync(path.join(dir, 'users.json'), 'utf8'));
+  assert.ok(Array.isArray(usuarios) && usuarios.length === resumo.users);
+});
+
+test('foto grande (perto do limite do celular) é aceita pelo servidor', async () => {
+  const big = `data:image/jpeg;base64,${'A'.repeat(380000)}`;
+  const r = await call('POST', '/api/admin/freelancers', lojaAdmin, {
+    name: 'Freela Foto Grande', phone: '', defaultAmount: 100, photo: big, photoConsent: true,
+  });
+  assert.equal(r.status, 201, `status ${r.status}: ${JSON.stringify(r.data)}`);
+});
+
+test('foto do cadastro: só com autorização; só o administrador lê; lista não traz a imagem', async () => {
+  const jpeg = 'data:image/jpeg;base64,/9j/4AAQSkZJRg==';
+  const semAutorizacao = await call('POST', '/api/admin/freelancers', lojaAdmin, {
+    name: 'Freela Foto', phone: '', defaultAmount: 100, photo: jpeg,
+  });
+  assert.equal(semAutorizacao.status, 400, 'sem autorização não guarda');
+  assert.equal((await call('POST', '/api/admin/freelancers', lojaAdmin, {
+    name: 'Freela Foto', phone: '', defaultAmount: 100, photo: 'data:image/png;base64,AAAA', photoConsent: true,
+  })).status, 400, 'só JPEG');
+
+  const ok = await call('POST', '/api/admin/freelancers', lojaAdmin, {
+    name: 'Freela Foto', phone: '', defaultAmount: 100, photo: jpeg, photoConsent: true,
+  });
+  assert.equal(ok.status, 201, JSON.stringify(ok.data));
+  const lista = (await call('GET', '/api/admin/freelancers', lojaAdmin)).data.freelancers;
+  const f = lista.find((x) => x.name === 'Freela Foto');
+  assert.equal(f.hasPhoto, true);
+  assert.ok(!('photo' in f), 'lista não traz a imagem');
+  assert.equal((await call('GET', `/api/admin/fotos/freelancer/${f.id}`, lojaAdmin)).data.photo, jpeg);
+  assert.equal((await call('GET', `/api/admin/fotos/freelancer/${f.id}`, joao)).status, 403, 'funcionário não vê');
+
+  // Remover a foto
+  assert.equal((await call('PUT', `/api/admin/freelancers/${f.id}`, lojaAdmin, {
+    name: 'Freela Foto', phone: '', defaultAmount: 100, photo: '',
+  })).status, 200);
+  assert.equal((await call('GET', '/api/admin/freelancers', lojaAdmin)).data.freelancers.find((x) => x.id === f.id).hasPhoto, false);
+
+  // Funcionário com foto e autorização
+  assert.equal((await call('PUT', `/api/admin/users/${joaoUserId}`, lojaAdmin, {
+    name: 'João Cozinha', role: 'user', sectors: ['cozinha'], canBuy: true, active: true, photo: jpeg,
+  })).status, 400, 'sem autorização o funcionário também não tem foto');
+  assert.equal((await call('PUT', `/api/admin/users/${joaoUserId}`, lojaAdmin, {
+    name: 'João Cozinha', role: 'user', sectors: ['cozinha'], canBuy: true, active: true, photo: jpeg, photoConsent: true,
+  })).status, 200);
+  const u = (await call('GET', '/api/admin/users', lojaAdmin)).data.users.find((x) => x.id === joaoUserId);
+  assert.equal(u.hasPhoto, true);
+  assert.ok(!('photo' in u));
+  assert.equal((await call('GET', `/api/admin/fotos/funcionario/${joaoUserId}`, lojaAdmin)).data.photo, jpeg);
+});
+
+test('câmara fria: temperatura 2x ao dia, lotes com validade de 7 meses, contagem, manutenção e alertas', async () => {
+  const { addMonths } = require('../server/camara');
+  assert.equal(addMonths('2026-11-30', 3), '2027-02-28', 'soma meses sem estourar o mês');
+  assert.equal(addMonths('2026-12-01', 7), '2027-07-01');
+
+  // Temperatura: dentro da faixa (-15 a -5)
+  const ok = await call('POST', '/api/camara/temperatura', joao, { period: 'almoco', temp: -10, note: '' });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.data.outOfRange, false);
+  // Fora da faixa: registra e vira alerta urgente
+  const fora = await call('POST', '/api/camara/temperatura', lojaAdmin, { period: 'noite', temp: -2 });
+  assert.equal(fora.data.outOfRange, true);
+  assert.equal((await call('POST', '/api/camara/temperatura', joao, { period: 'manha', temp: -10 })).status, 400);
+  const hoje = (await call('GET', '/api/camara/hoje', joao)).data;
+  assert.equal(hoje.slots.find((s) => s.period === 'almoco').record.temp, -10);
+  assert.equal(hoje.range.min, -15);
+  assert.equal(hoje.range.max, -5);
+  const alertas = (await call('GET', '/api/camara/alertas', lojaAdmin)).data.alerts;
+  assert.ok(alertas.some((a) => a.kind === 'temp_fora' && a.urgent), 'temperatura fora da faixa aparece');
+  assert.equal((await call('GET', '/api/camara/alertas', joao)).status, 403, 'funcionário não vê alertas');
+
+  // Produção: fabricação hoje, validade padrão de 7 meses, lote e quantidade de potes
+  const hojeIso = todayISO();
+  const lote = await call('POST', '/api/camara/lotes', joao, {
+    product: 'Caldo de galinha', category: 'Caldo', container: 'Pote 500ml', lot: 'L-001', producedDate: hojeIso, qtyProduced: 24,
+  });
+  assert.equal(lote.status, 201, JSON.stringify(lote.data));
+  assert.equal(lote.data.expiryDate, addMonths(hojeIso, 7));
+  const lotes = (await call('GET', '/api/camara/lotes', joao)).data.batches;
+  const meu = lotes.find((b) => b.id === lote.data.id);
+  assert.equal(meu.qtyCurrent, 24);
+  assert.equal(meu.validity, 'ok');
+  assert.equal((await call('POST', '/api/camara/lotes', joao, { product: 'X', producedDate: hojeIso, expiryDate: '2000-01-01', qtyProduced: 2 })).status, 400);
+
+  // Contagem diária: a quantidade contada vira o estoque atual
+  const contagem = (await call('GET', '/api/camara/contagem', joao)).data;
+  assert.ok(contagem.items.some((i) => i.id === lote.data.id && i.counted === null));
+  assert.equal((await call('POST', '/api/camara/contagem', joao, { counts: [{ batchId: lote.data.id, qty: 18 }] })).status, 200);
+  const depois = (await call('GET', '/api/camara/lotes', joao)).data.batches.find((b) => b.id === lote.data.id);
+  assert.equal(depois.qtyCurrent, 18);
+  assert.equal((await call('GET', '/api/camara/contagem', joao)).data.items.find((i) => i.id === lote.data.id).counted, 18);
+
+  // Manutenção a cada 3 meses: vence sem registro; registrada hoje, próxima em 3 meses
+  const m = await call('POST', '/api/camara/manutencao', lojaAdmin, { equipment: 'Câmara fria', name: 'Limpeza do evaporador', intervalMonths: 3 });
+  assert.equal(m.status, 201);
+  assert.equal((await call('POST', '/api/camara/manutencao', joao, { name: 'X' })).status, 403, 'funcionário não cadastra manutenção');
+  const plano = (await call('GET', '/api/camara/manutencao', joao)).data.plans.find((p) => p.name === 'Limpeza do evaporador');
+  assert.equal(plano.status, 'vencida');
+  assert.equal((await call('POST', `/api/camara/manutencao/${plano.id}/feita`, lojaAdmin, { note: 'ok' })).status, 200);
+  const feita = (await call('GET', '/api/camara/manutencao', joao)).data.plans.find((p) => p.id === plano.id);
+  assert.equal(feita.status, 'ok');
+  assert.equal(feita.nextDue, addMonths(hojeIso, 3));
+
+  // Descarte: zera o lote e sai do estoque
+  assert.equal((await call('PUT', `/api/camara/lotes/${lote.data.id}/descartar`, joao, {})).status, 403);
+  assert.equal((await call('PUT', `/api/camara/lotes/${lote.data.id}/descartar`, lojaAdmin, {})).status, 200);
+  assert.ok(!(await call('GET', '/api/camara/lotes', joao)).data.batches.some((b) => b.id === lote.data.id));
+
+  // Relatório para a vigilância
+  const rel = await call('GET', `/api/camara/relatorio?from=${hojeIso}&to=${hojeIso}`, lojaAdmin);
+  assert.equal(rel.status, 200);
+  assert.ok(rel.data.batches.some((b) => b.lot === 'L-001'));
+  assert.ok(rel.data.temps.length >= 2);
+  assert.equal(rel.data.maintenance, undefined, 'manutenção não entra no relatório da vigilância');
+  assert.equal((await call('GET', '/api/camara/relatorio', joao)).status, 403);
+
+  // Manutenção de outros equipamentos (freezer, coifa) e relatório próprio
+  const coifa = await call('POST', '/api/manutencao', lojaAdmin, { equipment: 'Coifa', name: 'Limpeza dos filtros', intervalMonths: 1 });
+  assert.equal(coifa.status, 201);
+  assert.equal((await call('POST', '/api/manutencao', lojaAdmin, { name: 'sem equipamento' })).status, 400, 'equipamento obrigatório');
+  const planos = (await call('GET', '/api/manutencao', lojaAdmin)).data.plans;
+  const filtros = planos.find((p) => p.name === 'Limpeza dos filtros');
+  assert.equal(filtros.equipment, 'Coifa');
+  assert.equal((await call('POST', `/api/manutencao/${filtros.id}/feita`, lojaAdmin, {})).status, 200);
+  const relM = await call('GET', `/api/manutencao/relatorio?from=${hojeIso}&to=${hojeIso}`, lojaAdmin);
+  assert.equal(relM.status, 200);
+  assert.ok(relM.data.done.some((x) => x.equipment === 'Coifa' && x.name === 'Limpeza dos filtros'));
+  assert.ok(relM.data.done.some((x) => x.equipment === 'Câmara fria' && x.name === 'Limpeza do evaporador'));
+  assert.ok(relM.data.status.some((x) => x.equipment === 'Coifa'));
+  assert.equal((await call('GET', '/api/manutencao/relatorio', joao)).status, 403);
+});
+
+test('custos: unidade e custo dos itens, preço sugerido e CMV da ficha', async () => {
+  const { convert, ingredientCost, productEconomics } = require('../server/custos');
+  assert.equal(convert(1, 'kg', 'g'), 1000);
+  assert.equal(convert(500, 'ml', 'litro'), 0.5);
+  assert.equal(convert(1, 'kg', 'litro'), null, 'peso não converte em volume');
+
+  const carne = await call('POST', '/api/admin/items', lojaAdmin, {
+    sector: 'producao', kind: 'estoque', name: 'Carne bovina (teste custo)', days: [0, 1, 2, 3, 4, 5, 6], unit: 'kg', cost: 40,
+  });
+  assert.equal(carne.status, 201, JSON.stringify(carne.data));
+  const agua = await call('POST', '/api/admin/items', lojaAdmin, {
+    sector: 'producao', kind: 'estoque', name: 'Água (teste custo)', days: [0, 1, 2, 3, 4, 5, 6], unit: 'litro', cost: 2,
+  });
+  assert.equal(agua.status, 201);
+  assert.equal((await call('POST', '/api/admin/items', lojaAdmin, { sector: 'producao', name: 'X', unit: 'xpto', cost: 1, days: [0] })).status, 400);
+  assert.equal((await call('POST', '/api/admin/items', lojaAdmin, { sector: 'producao', name: 'X', unit: 'kg', cost: -1, days: [0] })).status, 400);
+
+  const itens = (await call('GET', '/api/admin/items', lojaAdmin)).data.items;
+  const idCarne = itens.find((i) => i.name === 'Carne bovina (teste custo)').id;
+  const idAgua = itens.find((i) => i.name === 'Água (teste custo)').id;
+  assert.equal(itens.find((i) => i.id === idCarne).cost, 40);
+
+  // Caldo: 1 kg de carne + 9 litros de água rendem 10 litros; porção de 500 ml; CMV alvo 30%; preço atual R$ 15
+  const ficha = await call('POST', '/api/admin/fichas', lojaAdmin, {
+    name: 'Caldo custo teste', yieldQty: 10, yieldUnit: 'litro', portionQty: 500, portionUnit: 'ml', cmvTarget: 30, salePrice: 15,
+    ingredients: [{ itemId: idCarne, qtyNum: 1, qtyUnit: 'kg' }, { itemId: idAgua, qtyNum: 9, qtyUnit: 'litro' }],
+  });
+  assert.equal(ficha.status, 201, JSON.stringify(ficha.data));
+  const p = (await call('GET', '/api/fichas', lojaAdmin)).data.products.find((x) => x.name === 'Caldo custo teste');
+  assert.equal(p.economics.total, 58);
+  assert.equal(p.economics.costPerPortion, 2.9);
+  assert.equal(p.economics.suggestedPrice, 9.67);
+  assert.equal(p.economics.cmvNow, 19.3);
+  assert.equal(p.economics.status, 'bom');
+  assert.equal(p.ingredients.find((x) => x.itemId === idCarne).cost, 40);
+
+  // Unidade que não combina com o item é recusada (ex.: kg de água)
+  assert.equal((await call('POST', '/api/admin/fichas', lojaAdmin, {
+    name: 'Errada', ingredients: [{ itemId: idAgua, qtyNum: 1, qtyUnit: 'kg' }],
+  })).status, 400);
+  // Cálculo puro: CMV acima do alvo em mais de 10 pontos vira "alto"
+  assert.equal(productEconomics({ yieldQty: 1, yieldUnit: 'litro', portionQty: 1, portionUnit: 'litro', cmvTarget: 30, salePrice: 5 }, [4]).status, 'alto');
+
+  // Excluir item: bloqueado se está em uma ficha; liberado depois
+  assert.equal((await call('DELETE', `/api/admin/items/${idAgua}`, lojaAdmin)).status, 409, 'água está na ficha');
+  const novo = await call('POST', '/api/admin/items', lojaAdmin, { sector: 'producao', kind: 'estoque', name: 'Item para excluir', days: [0], unit: 'unidade', cost: 1 });
+  const idNovo = (await call('GET', '/api/admin/items', lojaAdmin)).data.items.find((i) => i.name === 'Item para excluir').id;
+  assert.equal(novo.status, 201);
+  assert.equal((await call('DELETE', `/api/admin/items/${idNovo}`, joao)).status, 403, 'funcionário não exclui item');
+  assert.equal((await call('DELETE', `/api/admin/items/${idNovo}`, lojaAdmin)).status, 200);
+  assert.ok(!(await call('GET', '/api/admin/items', lojaAdmin)).data.items.some((i) => i.id === idNovo));
+});
+
+test('tarefa por período: fica em andamento até ser feita e alerta só no último dia', async () => {
+  const hoje = todayISO();
+  const p = await call('POST', '/api/admin/tasks', lojaAdmin, {
+    title: 'Reforma do balcão', assignedUserId: joaoUserId, startDate: hoje, endDate: shiftDays(3), recurrence: 'period',
+  });
+  assert.equal(p.status, 201, JSON.stringify(p.data));
+  const dia = async (n) => (await call('GET', `/api/tasks/mine?date=${shiftDays(n)}`, joao)).data.tasks.find((x) => x.taskId === p.data.id);
+
+  assert.equal((await dia(2)).status, 'pendente');
+  assert.equal((await dia(4)), undefined, 'depois da data final não aparece');
+  assert.equal((await call('PUT', `/api/tasks/${p.data.id}/occurrence`, joao, { date: hoje, status: 'em_andamento' })).status, 200);
+  assert.equal((await dia(2)).status, 'em_andamento', 'continua em andamento nos dias seguintes');
+  assert.equal((await call('PUT', `/api/tasks/${p.data.id}/occurrence`, joao, { date: shiftDays(1), status: 'nao_realizado', newDate: shiftDays(5) })).status, 400, 'período não é remarcado');
+  assert.equal((await call('PUT', `/api/tasks/${p.data.id}/occurrence`, joao, { date: shiftDays(1), status: 'feito' })).status, 200);
+  assert.equal((await dia(3)).status, 'feito', 'depois de feita, todos os dias mostram feito');
+
+  // Período que terminou sem ser feito: um único alerta, no último dia
+  const antigo = await call('POST', '/api/admin/tasks', lojaAdmin, {
+    title: 'Pintura da parede', assignedUserId: joaoUserId, startDate: shiftDays(-4), endDate: shiftDays(-1), recurrence: 'period',
+  });
+  const alertas = (await call('GET', '/api/tasks/alerts', lojaAdmin)).data.alerts.filter((a) => a.taskId === antigo.data.id);
+  assert.equal(alertas.length, 1, 'um só alerta');
+  assert.equal(alertas[0].dueDate, shiftDays(-1));
+  assert.equal(alertas[0].kind, 'nao_verificado');
+});
+
+test('Meu dia: lembrete pessoal, recados do dia e não realizadas só para o administrador', async () => {
+  const hoje = todayISO();
+  // Qualquer pessoa cria lembrete para si
+  assert.equal((await call('POST', '/api/tasks/personal', joao, { title: 'Comprar embalagem', date: shiftDays(7) })).status, 201);
+  const futuro = (await call('GET', '/api/tasks/mine', joao)).data.tasks;
+  assert.ok(!futuro.some((t) => t.title === 'Comprar embalagem'), 'lembrete de daqui a 7 dias não aparece hoje');
+  assert.equal((await call('POST', '/api/tasks/personal', joao, { title: 'Ligar pro fornecedor', date: hoje })).status, 201);
+  const hojeJoao = (await call('GET', '/api/tasks/mine', joao)).data.tasks.find((t) => t.title === 'Ligar pro fornecedor');
+  assert.ok(hojeJoao && hojeJoao.personal);
+  // O administrador não vê o lembrete pessoal da equipe
+  assert.ok(!(await call('GET', `/api/tasks/board?date=${hoje}`, lojaAdmin)).data.tasks.some((t) => t.title === 'Ligar pro fornecedor'));
+  // Só a própria pessoa apaga o lembrete
+  assert.equal((await call('DELETE', `/api/tasks/personal/${hojeJoao.taskId}`, lojaAdmin)).status, 404);
+  assert.equal((await call('PUT', `/api/tasks/${hojeJoao.taskId}/occurrence`, joao, { date: hoje, status: 'feito' })).status, 200);
+
+  // Recados do dia: só o administrador escreve; aparecem para a equipe nas datas escolhidas
+  assert.equal((await call('POST', '/api/admin/messages', joao, { text: 'x', startDate: hoje })).status, 403);
+  assert.equal((await call('POST', '/api/admin/messages', lojaAdmin, { text: 'Semana forte, bora!', startDate: hoje, endDate: shiftDays(6) })).status, 201);
+  assert.equal((await call('POST', '/api/admin/messages', lojaAdmin, { text: 'Fim antes do início', startDate: hoje, endDate: shiftDays(-2) })).status, 400);
+  const msgs = (await call('GET', '/api/messages/today', joao)).data.messages;
+  assert.ok(msgs.some((m) => m.text === 'Semana forte, bora!'));
+  const recado = (await call('GET', '/api/admin/messages', lojaAdmin)).data.messages.find((m) => m.text === 'Semana forte, bora!');
+  assert.equal((await call('DELETE', `/api/admin/messages/${recado.id}`, lojaAdmin)).status, 200);
+  assert.ok(!(await call('GET', '/api/messages/today', joao)).data.messages.some((m) => m.text === 'Semana forte, bora!'));
+
+  // Relatório de não realizadas: só administrador
+  const relAdmin = await call('GET', `/api/reports?from=${shiftDays(-1)}&to=${hoje}`, lojaAdmin);
+  assert.equal(relAdmin.status, 200);
+  assert.ok(Array.isArray(relAdmin.data.tasks.notDone));
+  const relSup = await call('GET', `/api/reports?from=${shiftDays(-1)}&to=${hoje}`, supervisorToken);
+  assert.equal(relSup.status, 200);
+  assert.equal(relSup.data.tasks.notDone, null, 'supervisor não vê não realizadas');
+  assert.equal((await call('GET', '/api/admin/messages', supervisorToken)).status, 403);
+});
+
+test('preços e relatórios: funcionário não vê custo, CMV nem relatórios', async () => {
+  const hoje = todayISO();
+  const fichaFunc = await call('GET', '/api/fichas', joao);
+  assert.equal(fichaFunc.status, 200);
+  const jsonFunc = JSON.stringify(fichaFunc.data);
+  assert.ok(!jsonFunc.includes('economics'), 'funcionário não recebe economics');
+  assert.ok(!jsonFunc.includes('cmvTarget'), 'funcionário não recebe CMV alvo');
+  assert.ok(!jsonFunc.includes('salePrice'), 'funcionário não recebe preço de venda');
+  assert.ok(!jsonFunc.includes('itemCost') && !/"cost":/.test(jsonFunc), 'funcionário não recebe custos');
+  // Administrador continua vendo os preços
+  const fichaAdmin = await call('GET', '/api/fichas', lojaAdmin);
+  assert.ok(JSON.stringify(fichaAdmin.data).includes('economics'));
+  // Relatórios e cadastro de itens: só gestão
+  assert.equal((await call('GET', `/api/reports?from=${hoje}&to=${hoje}`, joao)).status, 403);
+  assert.equal((await call('GET', '/api/admin/items', joao)).status, 403);
+  assert.equal((await call('POST', '/api/admin/items', joao, { name: 'X', sector: 'cozinha', unit: 'unidade' })).status, 403);
+});
+
+test('estoque e preços: compra cria item novo, soma estoque, atualiza custo, guarda histórico e dá baixa', async () => {
+  const chave = (await call('POST', '/api/integrations', lojaAdmin, { name: 'Integração estoque', scopes: ['compras'] })).data.token;
+  const req = (path, opts = {}) => fetch(`${base}${path}`, {
+    ...opts, headers: { 'X-Api-Key': chave, 'Content-Type': 'application/json', ...(opts.headers || {}) },
+  });
+  // Item novo comprado: entra no catálogo, estoque soma, custo = preço unitário
+  const compra = await req('/api/v1/compras/registro', {
+    method: 'POST',
+    body: JSON.stringify({ item: 'Molho teste estoque', quantidade: 20, precoTotal: 798, fornecedor: 'Fornecedor Teste', unidade: 'garrafa', estoqueMinimo: 5 }),
+  });
+  assert.equal(compra.status, 201, await compra.clone().text());
+  const c1 = await compra.json();
+  assert.equal(c1.criadoAgora, true);
+  assert.equal(c1.estoque, 20);
+  assert.equal(c1.custo, 39.9);
+  assert.equal(c1.precoUnitario, 39.9);
+  assert.equal(c1.baixaNoPedido, false);
+
+  // Pedido pendente + nova compra: dá baixa e soma de novo, histórico guarda os dois preços
+  const pedido = await req('/api/v1/compras/pedidos', { method: 'POST', body: JSON.stringify({ item: 'Molho teste estoque', quantidade: '10' }) });
+  assert.equal(pedido.status, 201);
+  const compra2 = await (await req('/api/v1/compras/registro', {
+    method: 'POST', body: JSON.stringify({ item: 'molho TESTE estoque', quantidade: 10, precoUnitario: 45.5, fornecedor: 'Fornecedor B' }),
+  })).json();
+  assert.equal(compra2.estoque, 30);
+  assert.equal(compra2.custo, 45.5, 'custo atualizado para o último preço pago');
+  assert.equal(compra2.baixaNoPedido, true);
+  assert.equal(compra2.precos.registros, 2);
+  assert.equal(compra2.precos.menor, 39.9);
+  assert.equal(compra2.precos.maior, 45.5);
+
+  const hist = await (await req('/api/v1/precos?item=' + encodeURIComponent('Molho teste estoque'))).json();
+  assert.equal(hist.historico.length, 2);
+  assert.equal(hist.historico[0].fornecedor, 'Fornecedor B');
+
+  // Saída/consumo subtrai e alerta abaixo do mínimo
+  const saida = await (await req('/api/v1/estoque/ajuste', {
+    method: 'POST', body: JSON.stringify({ item: 'Molho teste estoque', tipo: 'saida', quantidade: 27, motivo: 'uso na cozinha' }),
+  })).json();
+  assert.equal(saida.estoque, 3);
+  assert.equal(saida.abaixoDoMinimo, true);
+  const estoque = await (await req('/api/v1/estoque')).json();
+  assert.ok(estoque.abaixoDoMinimo.includes('Molho teste estoque'));
+
+  // Item novo avulso e pedido com criação automática
+  const novo = await req('/api/v1/itens', { method: 'POST', body: JSON.stringify({ item: 'Hashi teste novo', categoria: 'embalagens' }) });
+  assert.equal(novo.status, 201);
+  const pedidoNovo = await req('/api/v1/compras/pedidos', {
+    method: 'POST', body: JSON.stringify({ item: 'Torradinha teste nova', quantidade: '2', criarSeNaoExistir: true }),
+  });
+  assert.equal(pedidoNovo.status, 201);
+
+  // Tela de itens enxerga estoque e histórico
+  const itens = (await call('GET', '/api/admin/items', lojaAdmin)).data.items;
+  const shoyu = itens.find((i) => i.name === 'Molho teste estoque');
+  assert.equal(shoyu.stockQty, 3);
+  assert.equal(shoyu.belowMin, true);
+  assert.equal(shoyu.priceHistory.ultimo, 45.5);
+  assert.equal(shoyu.priceHistory.recentes.length, 2);
+});
+
+test('câmara fria via integração: registrar e consultar temperatura (escopo checklist)', async () => {
+  const hoje = todayISO();
+  const chave = (await call('POST', '/api/integrations', lojaAdmin, { name: 'Integração camara', scopes: ['checklist'] })).data.token;
+  const req = (path, opts = {}) => fetch(`${base}${path}`, {
+    ...opts, headers: { 'X-Api-Key': chave, 'Content-Type': 'application/json', ...(opts.headers || {}) },
+  });
+  const reg = await req('/api/v1/camara/temperatura', {
+    method: 'POST', body: JSON.stringify({ data: hoje, periodo: 'almoço', temperatura: -11, observacao: 'informado pela administração' }),
+  });
+  assert.equal(reg.status, 201, await reg.clone().text());
+  const r = await reg.json();
+  assert.equal(r.temperatura, -11);
+  assert.equal(r.periodo, 'almoco');
+  assert.equal(r.foraDaFaixa, false);
+  assert.deepEqual(r.faixaAceita, { minima: -15, maxima: -5 });
+
+  const consulta = await (await req('/api/v1/camara/temperatura')).json();
+  const almoco = consulta.verificacoes.find((v) => v.periodo === 'almoco');
+  assert.equal(almoco.registro.temperatura, -11);
+  assert.equal(almoco.registro.foraDaFaixa, false);
+
+  // Fora da faixa é sinalizado; período inválido e dia futuro são recusados
+  const fora = await (await req('/api/v1/camara/temperatura', {
+    method: 'POST', body: JSON.stringify({ periodo: 'noite', temperatura: -2 }),
+  })).json();
+  assert.equal(fora.foraDaFaixa, true);
+  assert.equal((await req('/api/v1/camara/temperatura', {
+    method: 'POST', body: JSON.stringify({ periodo: 'tarde', temperatura: -11 }),
+  })).status, 400);
+  assert.equal((await req('/api/v1/camara/temperatura', {
+    method: 'POST', body: JSON.stringify({ data: '2999-01-01', periodo: 'almoco', temperatura: -11 }),
+  })).status, 400);
+  // Sem escopo checklist não acessa
+  const chaveCompras = (await call('POST', '/api/integrations', lojaAdmin, { name: 'Integração sem checklist', scopes: ['compras'] })).data.token;
+  assert.equal((await fetch(`${base}/api/v1/camara/temperatura`, { headers: { 'X-Api-Key': chaveCompras } })).status, 403);
+});
+
+test('produção de amanhã: explosão de ingredientes, faltas, tarefas e compras sem duplicar', async () => {
+  const { explodeNeeds } = require('../server/producao');
+  // Cálculo puro: duas fichas usando o mesmo item somam; conversão g→kg; falta e mínimo
+  const needs = explodeNeeds(
+    [{ productId: 'p1', quantity: 2 }, { productId: 'p2', quantity: 1 }],
+    [
+      { product_id: 'p1', product_name: 'Prato', item_id: 'i1', item_name: 'Carne', sector: 'cozinha', item_unit: 'kg', item_cost: 40, stock_qty: 1, stock_min: 0.5, qty_num: 500, qty_unit: 'g' },
+      { product_id: 'p2', product_name: 'Sobá', item_id: 'i1', item_name: 'Carne', sector: 'cozinha', item_unit: 'kg', item_cost: 40, stock_qty: 1, stock_min: 0.5, qty_num: 1, qty_unit: 'kg' },
+      { product_id: 'p1', product_name: 'Prato', item_id: 'i2', item_name: 'Cebola', sector: 'cozinha', item_unit: 'kg', item_cost: 5, stock_qty: 10, stock_min: 9, qty_num: 1, qty_unit: 'kg' },
+      { product_id: 'p1', product_name: 'Prato', item_id: 'i3', item_name: 'Sal', sector: 'cozinha', item_unit: 'kg', item_cost: 2, stock_qty: 3, stock_min: 0, qty_num: 0, qty_unit: '' },
+    ]
+  );
+  const carne = needs.find((n) => n.itemId === 'i1');
+  assert.equal(carne.need, 2, '2×500g + 1×1kg = 2kg');
+  assert.equal(carne.missing, 1);
+  assert.equal(carne.status, 'falta');
+  assert.equal(carne.needCost, 80);
+  assert.equal(needs.find((n) => n.itemId === 'i2').status, 'abaixo_minimo', 'sobra 8kg, abaixo do mínimo 9');
+  assert.equal(needs.find((n) => n.itemId === 'i3').status, 'sem_quantidade');
+  assert.equal(needs[0].status, 'falta', 'faltas vêm primeiro');
+
+  // Itens com estoque e fichas reais
+  const mkItem = async (name, unit, cost, stockQty, stockMin) => {
+    const r = await call('POST', '/api/admin/items', lojaAdmin, {
+      sector: 'producao', kind: 'estoque', name, days: [0, 1, 2, 3, 4, 5, 6], unit, cost, stockQty, stockMin,
+    });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    return (await call('GET', '/api/admin/items', lojaAdmin)).data.items.find((i) => i.name === name).id;
+  };
+  const idCostela = await mkItem('Costela (teste produção)', 'kg', 50, 3, 1);
+  const idMandioca = await mkItem('Mandioca (teste produção)', 'kg', 6, 20, 5);
+  const ficha = await call('POST', '/api/admin/fichas', lojaAdmin, {
+    name: 'Caldo de costela (teste produção)', yieldQty: 10, yieldUnit: 'litro',
+    portionQty: 500, portionUnit: 'ml', cmvTarget: 30, salePrice: 34.9,
+    ingredients: [
+      { itemId: idCostela, qtyNum: 2, qtyUnit: 'kg' },
+      { itemId: idMandioca, qtyNum: 3, qtyUnit: 'kg' },
+    ],
+  });
+  assert.equal(ficha.status, 201, JSON.stringify(ficha.data));
+
+  const amanha = shiftDays(1);
+  // Funcionário vê, mas não monta
+  assert.equal((await call('PUT', '/api/producao', joao, { date: amanha, items: [{ productId: ficha.data.id, quantity: 2 }] })).status, 403);
+  const montada = await call('PUT', '/api/producao', lojaAdmin, {
+    date: amanha, items: [{ productId: ficha.data.id, quantity: 2 }],
+  });
+  assert.equal(montada.status, 200, JSON.stringify(montada.data));
+  const planId = montada.data.id;
+
+  const vista = (await call('GET', `/api/producao?date=${amanha}`, lojaAdmin)).data;
+  assert.equal(vista.plan.items[0].quantity, 2);
+  const faltaCostela = vista.needs.find((n) => n.name === 'Costela (teste produção)');
+  assert.equal(faltaCostela.need, 4);
+  assert.equal(faltaCostela.missing, 1, 'precisa 4kg, tem 3kg');
+  assert.equal(faltaCostela.status, 'falta');
+  assert.equal(faltaCostela.needCost, 200, 'custo visível para quem tem permissão de preços');
+  assert.equal(vista.needs.find((n) => n.name === 'Mandioca (teste produção)').status, 'tem');
+  assert.equal(vista.summary.faltas, 1);
+
+  // Funcionário vê as faltas, sem custo
+  const vistaJoao = (await call('GET', `/api/producao?date=${amanha}`, joao)).data;
+  assert.equal(vistaJoao.podeEditar, false);
+  assert.ok(!('needCost' in vistaJoao.needs[0]), 'custo escondido sem permissão de preços');
+  assert.equal(vistaJoao.users.length, 0);
+
+  // Gerar tarefas (para o João) e compras; repetir não duplica
+  const acoes = await call('POST', `/api/producao/${planId}/acoes`, lojaAdmin, {
+    tarefas: true, compras: true, responsaveis: [joaoUserId],
+  });
+  assert.equal(acoes.status, 200, JSON.stringify(acoes.data));
+  assert.equal(acoes.data.tarefasCriadas, 1);
+  assert.equal(acoes.data.comprasCriadas, 1);
+  const tarefas = (await call('GET', '/api/admin/tasks', lojaAdmin)).data.tasks
+    .filter((t) => t.title.startsWith('Providenciar ingredientes'));
+  assert.equal(tarefas.length, 1);
+  assert.ok(tarefas[0].details.includes('Costela (teste produção)'));
+  const compras = (await call('GET', '/api/purchases', lojaAdmin)).data.purchases
+    .filter((p) => p.name === 'Costela (teste produção)');
+  assert.equal(compras.length, 1);
+  assert.ok(compras[0].qty.includes('falta 1 kg'));
+
+  const deNovo = await call('POST', `/api/producao/${planId}/acoes`, lojaAdmin, {
+    tarefas: true, compras: true, responsaveis: [joaoUserId],
+  });
+  assert.equal(deNovo.data.tarefasCriadas, 0, 'não duplica tarefa');
+  assert.equal(deNovo.data.comprasCriadas, 0, 'não duplica compra');
+  assert.equal(deNovo.data.jaGerado.tarefas, true);
+  assert.equal(deNovo.data.jaGerado.compras, true);
+});
+
+test('integração: fichas e produção pela chave (criar ficha pelo nome, montar e consultar)', async () => {
+  const chave = (await call('POST', '/api/integrations', lojaAdmin, {
+    name: 'Integração produção', scopes: ['checklist', 'tarefas', 'compras'],
+  })).data.token;
+  const req = (path, opts = {}) => fetch(`${base}${path}`, {
+    ...opts, headers: { 'X-Api-Key': chave, 'Content-Type': 'application/json', ...(opts.headers || {}) },
+  });
+
+  const criada = await req('/api/v1/fichas', {
+    method: 'POST',
+    body: JSON.stringify({
+      nome: 'Sobá (teste integração produção)',
+      rendimentoQtd: 5, rendimentoUnidade: 'litro', porcaoQtd: 500, porcaoUnidade: 'ml',
+      precoVenda: 39.9, cmvAlvo: 30,
+      ingredientes: [
+        { item: 'Costela (teste produção)', quantidade: 1, unidade: 'kg' },
+        { item: 'Mandioca (teste produção)', quantidade: 500, unidade: 'g' },
+      ],
+    }),
+  });
+  assert.equal(criada.status, 201, await criada.clone().text());
+
+  const fichas = await (await req('/api/v1/fichas')).json();
+  const soba = fichas.fichas.find((f) => f.nome === 'Sobá (teste integração produção)');
+  assert.ok(soba, 'ficha criada pela integração aparece');
+  assert.equal(soba.custoTotal, 53, '1kg×50 + 0,5kg×6');
+  assert.equal(soba.custoPorPorcao, 5.3);
+  assert.equal(soba.margemPorPorcao, 34.6);
+
+  const depoisDeAmanha = shiftDays(2);
+  const montada = await req('/api/v1/producao', {
+    method: 'PUT',
+    body: JSON.stringify({
+      data: depoisDeAmanha,
+      itens: [
+        { produto: 'Sobá (teste integração produção)', quantidade: 4 },
+        { produto: 'Caldo de costela (teste produção)', quantidade: 1 },
+      ],
+    }),
+  });
+  assert.equal(montada.status, 200, await montada.clone().text());
+  const prod = await montada.json();
+  const costela = prod.necessidades.find((n) => n.item === 'Costela (teste produção)');
+  assert.equal(costela.precisa, 6, '4×1kg + 1×2kg');
+  assert.equal(costela.falta, 3, 'estoque de 3kg');
+  assert.equal(costela.situacao, 'falta');
+  assert.equal(prod.resumo.faltas, 1);
+
+  const consulta = await (await req(`/api/v1/producao?data=${depoisDeAmanha}`)).json();
+  assert.equal(consulta.producao.pratos.length, 2);
+
+  // Sem escopo checklist não acessa fichas/produção
+  const chaveCompras = (await call('POST', '/api/integrations', lojaAdmin, { name: 'Integração só compras 2', scopes: ['compras'] })).data.token;
+  assert.equal((await fetch(`${base}/api/v1/producao`, { headers: { 'X-Api-Key': chaveCompras } })).status, 403);
+  assert.equal((await fetch(`${base}/api/v1/fichas`, { headers: { 'X-Api-Key': chaveCompras } })).status, 403);
+});
+
+test('ficha abastecida pela compra: custo recalcula, incompleta sinalizada, apelido da nota e atualização ditada', async () => {
+  const chave = (await call('POST', '/api/integrations', lojaAdmin, {
+    name: 'Integração ficha compra', scopes: ['compras', 'checklist'],
+  })).data.token;
+  const req = (path, opts = {}) => fetch(`${base}${path}`, {
+    ...opts, headers: { 'X-Api-Key': chave, 'Content-Type': 'application/json' },
+  });
+  const post = async (path, body, method = 'POST') => {
+    const r = await req(path, { method, body: JSON.stringify(body) });
+    return { status: r.status, data: await r.json().catch(() => ({})) };
+  };
+
+  // Ingrediente no catálogo sem custo + ficha incompleta (sem rendimento/porção/preço)
+  await post('/api/v1/itens', { item: 'Carne (teste ficha)', unidade: 'kg', setor: 'cozinha' });
+  const criada = await post('/api/v1/fichas', {
+    nome: 'Prato abastecido (teste)', ingredientes: [{ item: 'Carne (teste ficha)', quantidade: 2, unidade: 'kg' }],
+  });
+  assert.equal(criada.status, 201, JSON.stringify(criada.data));
+  let fichas = (await (await req('/api/v1/fichas')).json());
+  let ficha = fichas.fichas.find((f) => f.nome === 'Prato abastecido (teste)');
+  assert.equal(ficha.completa, false);
+  assert.ok(ficha.faltas.some((x) => x.includes('sem custo')), 'sinaliza ingrediente sem custo');
+  assert.ok(ficha.faltas.some((x) => x.includes('sem rendimento')));
+  assert.ok(ficha.faltas.some((x) => x.includes('sem porção')));
+  assert.ok(ficha.faltas.some((x) => x.includes('sem preço de venda')));
+  assert.equal(ficha.custoTotal, 0);
+  assert.ok(fichas.resumo.itensTotal >= fichas.resumo.itensComCusto);
+
+  // Compra com o nome da nota ligado ao ingrediente: atualiza custo e a ficha recalcula
+  const compra = await post('/api/v1/compras/registro', {
+    item: 'CARNE BOVINA KG (nota teste)', itemCatalogo: 'Carne (teste ficha)',
+    quantidade: 10, precoTotal: 500, fornecedor: 'Fornecedor (teste)', unidade: 'kg', data: todayISO(),
+  });
+  assert.equal(compra.status, 201, JSON.stringify(compra.data));
+  assert.equal(compra.data.nome, 'Carne (teste ficha)');
+  assert.equal(compra.data.custo, 50);
+  assert.deepEqual(compra.data.fichasAfetadas, ['Prato abastecido (teste)']);
+
+  fichas = (await (await req('/api/v1/fichas')).json());
+  ficha = fichas.fichas.find((f) => f.nome === 'Prato abastecido (teste)');
+  assert.equal(ficha.custoTotal, 100, '2 kg x R$ 50 recalculado pela compra');
+  assert.ok(!ficha.faltas.some((x) => x.includes('sem custo')), 'não falta mais custo');
+  const ing = ficha.ingredientes[0];
+  assert.equal(ing.ultimaCompra.fornecedor, 'Fornecedor (teste)');
+  assert.equal(ing.ultimaCompra.precoUnitario, 50);
+  assert.ok(ing.custoOrigem.includes('Fornecedor (teste)'), 'origem do custo registrada');
+  assert.ok(ing.custoAtualizadoEm, 'quando o custo mudou');
+
+  // Apelido guardado: próxima compra só com o nome da nota cai no mesmo ingrediente
+  const compra2 = await post('/api/v1/compras/registro', {
+    item: 'carne bovina kg (nota teste)', quantidade: 10, precoTotal: 600,
+    fornecedor: 'Outro (teste)', unidade: 'kg', data: todayISO(),
+  });
+  assert.equal(compra2.status, 201, JSON.stringify(compra2.data));
+  assert.equal(compra2.data.nome, 'Carne (teste ficha)');
+  assert.equal(compra2.data.custo, 60);
+  const apelidos = (await (await req('/api/v1/itens/apelidos')).json()).apelidos;
+  assert.ok(apelidos.some((a) => a.item === 'Carne (teste ficha)'), 'apelido listado');
+
+  // Abastecer ditando: mescla rendimento/porção/preço sem apagar ingrediente -> ficha completa
+  const abastecida = await post(`/api/v1/fichas/${ficha.id}/ingredientes`, {
+    rendimentoQtd: 10, rendimentoUnidade: 'litro', porcaoQtd: 500, porcaoUnidade: 'ml', precoVenda: 34.9, precoIfood: 39.9,
+    ingredientes: [{ item: 'Carne (teste ficha)', quantidade: 2, unidade: 'kg' }],
+  }, 'PUT');
+  assert.equal(abastecida.status, 200, JSON.stringify(abastecida.data));
+  assert.equal(abastecida.data.ficha.completa, true, JSON.stringify(abastecida.data.ficha.faltas));
+  assert.equal(abastecida.data.ficha.custoTotal, 120, '2 kg x R$ 60');
+  assert.equal(abastecida.data.ficha.custoPorPorcao, 6, '120 / 20 porções');
+  assert.equal(abastecida.data.ficha.margemPorPorcao, 28.9);
+
+  // Painel de CMV por canal: WhatsApp sem desconto; iFood com hipótese de 23% sinalizada
+  let painel = await (await req('/api/v1/fichas/painel-cmv')).json();
+  assert.equal(painel.descontoIfoodPct, 23);
+  assert.equal(painel.descontoIfoodConfirmado, false);
+  assert.ok(painel.aviso.includes('HIPÓTESE'));
+  let prato = painel.pratos.find((x) => x.nome === 'Prato abastecido (teste)');
+  assert.equal(prato.whatsapp.preco, 34.9);
+  assert.equal(prato.whatsapp.cmvPct, 17.2, '6 / 34,90');
+  assert.equal(prato.whatsapp.margem, 28.9);
+  assert.equal(prato.whatsapp.situacao, 'bom');
+  assert.equal(prato.ifood.preco, 39.9);
+  assert.equal(prato.ifood.receitaLiquida, 30.72, '39,90 x (1 - 23%)');
+  assert.equal(prato.ifood.cmvPct, 19.5, '6 / 30,72');
+  assert.equal(prato.ifood.margem, 24.72);
+  // Preço ideal na meta de 30%: WhatsApp 6/0,30 = 20; iFood já com o desconto hipótese de 23%
+  assert.equal(prato.whatsapp.precoIdeal, 20);
+  assert.equal(prato.ifood.precoIdeal, 25.97, '6 / 0,30 / 0,77');
+  assert.equal(prato.whatsapp.diferencaParaIdeal, 14.9, 'folga sobre o ideal');
+  assert.equal(prato.precoIdealWhatsApp, 20);
+  assert.equal(prato.precoIdealIfood, 25.97);
+  // Ficha incompleta no painel: sem margem inventada
+  const incompleta = painel.pratos.find((x) => !x.completa && !x.custoCompleto);
+  if (incompleta) {
+    assert.equal(incompleta.whatsapp.margem, null);
+    assert.equal(incompleta.whatsapp.cmvPct, null, 'sem custo confiável não ganha CMV inventado');
+    assert.equal(incompleta.whatsapp.precoIdeal, null, 'sem custo confiável não ganha preço ideal inventado');
+  }
+  // Confirmar o desconto real ditando pela integração
+  const cfg = await post('/api/v1/fichas/config', { descontoIfoodPct: 27, confirmado: true }, 'PUT');
+  assert.equal(cfg.status, 200, JSON.stringify(cfg.data));
+  painel = await (await req('/api/v1/fichas/painel-cmv')).json();
+  assert.equal(painel.descontoIfoodPct, 27);
+  assert.equal(painel.descontoIfoodConfirmado, true);
+  assert.equal(painel.aviso, null);
+  prato = painel.pratos.find((x) => x.nome === 'Prato abastecido (teste)');
+  assert.equal(prato.ifood.receitaLiquida, 29.13, '39,90 x (1 - 27%)');
+  assert.equal(prato.ifood.cmvPct, 20.6);
+
+  // Compra nova do insumo (R$ 60 -> R$ 70/kg) recalcula custo, CMV e preço ideal na hora,
+  // sem clique de confirmação, em todas as fichas que usam o insumo
+  const compra3 = await post('/api/v1/compras/registro', {
+    item: 'Carne (teste ficha)', quantidade: 10, precoTotal: 700,
+    fornecedor: 'Fornecedor (teste)', unidade: 'kg', data: todayISO(),
+  });
+  assert.equal(compra3.data.custo, 70);
+  assert.ok(compra3.data.fichasAfetadas.includes('Prato abastecido (teste)'));
+  painel = await (await req('/api/v1/fichas/painel-cmv')).json();
+  prato = painel.pratos.find((x) => x.nome === 'Prato abastecido (teste)');
+  assert.equal(prato.custoPorPorcao, 7, '2 kg x R$ 70 / 20 porções');
+  assert.equal(prato.whatsapp.cmvPct, 20.1, '7 / 34,90 — CMV subiu com a compra');
+  assert.equal(prato.whatsapp.precoIdeal, 23.33, '7 / 0,30');
+  assert.equal(prato.ifood.precoIdeal, 31.96, '7 / 0,30 / 0,73 (desconto confirmado de 27%)');
+
+  // atualizarSeExistir não duplica ficha de mesmo nome
+  const deNovo = await post('/api/v1/fichas', {
+    nome: 'Prato abastecido (teste)', atualizarSeExistir: true,
+    rendimentoQtd: 10, rendimentoUnidade: 'litro', porcaoQtd: 500, porcaoUnidade: 'ml', precoVenda: 34.9, precoIfood: 39.9,
+    ingredientes: [{ item: 'Carne (teste ficha)', quantidade: 1, unidade: 'kg' }],
+  });
+  assert.equal(deNovo.data.atualizada, true);
+  fichas = (await (await req('/api/v1/fichas')).json());
+  assert.equal(fichas.fichas.filter((f) => f.nome === 'Prato abastecido (teste)').length, 1, 'sem duplicar');
+
+  // Preço médio de mercado (estimativa): alimenta ficha/painel marcado, compra real substitui
+  await post('/api/v1/itens', { item: 'Shitake (teste mercado)', unidade: 'kg', setor: 'cozinha' });
+  const semFonte = await post('/api/v1/itens/preco-mercado', { item: 'Shitake (teste mercado)', precoMercado: 80, data: todayISO() });
+  assert.equal(semFonte.status, 400, 'fonte é obrigatória');
+  const mercado = await post('/api/v1/itens/preco-mercado', {
+    item: 'Shitake (teste mercado)', precoMercado: 80, unidade: 'kg',
+    fonte: 'pesquisa teste', data: todayISO(),
+  });
+  assert.equal(mercado.status, 201, JSON.stringify(mercado.data));
+  assert.equal(mercado.data.estimativa, true);
+  const fichaMercado = await post('/api/v1/fichas', {
+    nome: 'Yakisoba shitake (teste mercado)', rendimentoQtd: 10, rendimentoUnidade: 'litro',
+    porcaoQtd: 500, porcaoUnidade: 'ml', precoWhatsApp: 39.9, precoIfood: 44.9,
+    ingredientes: [{ item: 'Shitake (teste mercado)', quantidade: 1, unidade: 'kg' }],
+  });
+  assert.equal(fichaMercado.status, 201, JSON.stringify(fichaMercado.data));
+  painel = await (await req('/api/v1/fichas/painel-cmv')).json();
+  prato = painel.pratos.find((x) => x.nome === 'Yakisoba shitake (teste mercado)');
+  assert.equal(prato.completa, true);
+  assert.equal(prato.temEstimativa, true, 'painel sinaliza estimativa');
+  assert.deepEqual(prato.ingredientesEstimados, ['Shitake (teste mercado)']);
+  assert.equal(prato.custoPorPorcao, 4, '80 / 20 porções, pela estimativa');
+  assert.ok(prato.whatsapp.margem > 0, 'margem calculada com estimativa marcada');
+  // Compra real substitui e limpa a estimativa
+  const compraReal = await post('/api/v1/compras/registro', {
+    item: 'Shitake (teste mercado)', quantidade: 5, precoTotal: 350,
+    fornecedor: 'Fornecedor real (teste)', unidade: 'kg', data: todayISO(),
+  });
+  assert.equal(compraReal.data.custo, 70);
+  painel = await (await req('/api/v1/fichas/painel-cmv')).json();
+  prato = painel.pratos.find((x) => x.nome === 'Yakisoba shitake (teste mercado)');
+  assert.equal(prato.temEstimativa, false, 'estimativa substituída pela compra real');
+  assert.equal(prato.custoPorPorcao, 3.5, '70 / 20 porções, preço real');
+
+  // Funcionário sem permissão de preços não vê custo/origem/última compra
+  const vistaJoao = (await call('GET', '/api/fichas', joao)).data;
+  const fj = vistaJoao.products.find((p) => p.name === 'Prato abastecido (teste)');
+  assert.ok(fj, 'funcionário vê a ficha');
+  assert.equal(fj.economics, undefined);
+  assert.equal(fj.ingredients[0].ultimaCompra, undefined);
+  assert.equal(fj.ingredients[0].custoOrigem, undefined);
+  assert.ok(!fj.faltas.some((x) => x.includes('sem custo')), 'falta de custo não vaza para funcionário');
+});
+
+
+test('custo real de nota antiga e correção de unidade pela integração (sem entrada de estoque)', async () => {
+  const chave = (await call('POST', '/api/integrations', lojaAdmin, {
+    name: 'Integração custo real', scopes: ['compras', 'checklist'],
+  })).data.token;
+  const req = (path, opts = {}) => fetch(`${base}${path}`, {
+    ...opts, headers: { 'X-Api-Key': chave, 'Content-Type': 'application/json' },
+  });
+  const post = async (path, body) => {
+    const r = await req(path, { method: 'POST', body: JSON.stringify(body) });
+    return { status: r.status, data: await r.json().catch(() => ({})) };
+  };
+
+  // Item cadastrado como "unidade", sem estoque/custo: preço por kg não entrava
+  await post('/api/v1/itens', { item: 'Bucho (teste custo real)', unidade: 'unidade', setor: 'cozinha' });
+  const semCorrigir = await post('/api/v1/itens/custo-real', {
+    item: 'Bucho (teste custo real)', precoUnitario: 17.9, unidade: 'kg',
+    data: '2026-12-16', fornecedor: 'Fornecedor (teste)',
+  });
+  assert.equal(semCorrigir.status, 400, 'kg em item unidade é recusado sem corrigir');
+
+  // Com corrigirUnidade: unidade vira kg, custo real entra, estoque continua 0
+  const lancado = await post('/api/v1/itens/custo-real', {
+    item: 'Bucho (teste custo real)', precoUnitario: 17.9, unidade: 'kg', corrigirUnidade: true,
+    quantidade: 23.744, precoTotal: 425.02, data: '2026-12-16', fornecedor: 'Fornecedor (teste)',
+  });
+  assert.equal(lancado.status, 201, JSON.stringify(lancado.data));
+  assert.equal(lancado.data.unidade, 'kg');
+  assert.equal(lancado.data.custo, 17.9);
+  assert.equal(lancado.data.estoque, 0, 'sem entrada de estoque');
+  assert.equal(lancado.data.entradaEstoque, false);
+
+  // Relançar a mesma nota não duplica histórico nem soma estoque
+  const deNovo = await post('/api/v1/itens/custo-real', {
+    item: 'Bucho (teste custo real)', precoUnitario: 17.9, unidade: 'kg',
+    quantidade: 23.744, precoTotal: 425.02, data: '2026-12-16', fornecedor: 'Fornecedor (teste)',
+  });
+  assert.equal(deNovo.status, 201);
+  const precos = await (await req('/api/v1/precos?item=' + encodeURIComponent('Bucho (teste custo real)'))).json();
+  assert.equal(precos.historico.length, 1, 'histórico sem duplicar');
+  assert.equal(precos.historico[0].origem, 'nota-antiga');
+  assert.equal(precos.estoque, 0);
+
+  // Preço de mercado corrigindo a unidade junto (estimativa laranja)
+  await post('/api/v1/itens', { item: 'Cabotiá (teste custo real)', unidade: 'unidade', setor: 'cozinha' });
+  const mercado = await post('/api/v1/itens/preco-mercado', {
+    item: 'Cabotiá (teste custo real)', precoMercado: 5.78, unidade: 'kg', corrigirUnidade: true,
+    fonte: 'pesquisa teste', data: todayISO(),
+  });
+  assert.equal(mercado.status, 201, JSON.stringify(mercado.data));
+  assert.equal(mercado.data.unidade, 'kg');
+  assert.equal(mercado.data.estimativa, true);
+
+  // Trocar unidade com custo entre famílias diferentes é recusado (não quebra números)
+  const trocaRuim = await post('/api/v1/itens/unidade', { item: 'Bucho (teste custo real)', unidadeNova: 'unidade' });
+  assert.equal(trocaRuim.status, 400);
+});
+
+// ---------- financeiro: contas a pagar e a receber (somente administradores) ----------
+test('financeiro: só administrador vê; supervisor e funcionário recebem 403', async () => {
+  assert.equal((await call('GET', '/api/admin/financeiro', lojaAdmin)).status, 200);
+  assert.equal((await call('GET', '/api/admin/financeiro', supervisorToken)).status, 403, 'supervisor não vê financeiro');
+  assert.equal((await call('GET', '/api/admin/financeiro', joao)).status, 403, 'funcionário não vê financeiro');
+  assert.equal((await call('POST', '/api/admin/financeiro', joao, { descricao: 'X', valor: 10 })).status, 403);
+  assert.equal((await call('POST', '/api/admin/financeiro', supervisorToken, { descricao: 'X', valor: 10 })).status, 403);
+  assert.equal((await call('PUT', '/api/admin/financeiro/qualquer-id', joao, { descricao: 'X' })).status, 403, 'funcionário não edita conta');
+  assert.equal((await call('PUT', '/api/admin/financeiro/qualquer-id', supervisorToken, { descricao: 'X' })).status, 403, 'supervisor não edita conta');
+});
+
+test('financeiro: lançar, vencido, baixa com data, desfazer e totais', async () => {
+  const hoje = todayISO();
+  const vencida = await call('POST', '/api/admin/financeiro', lojaAdmin, {
+    tipo: 'pagar', contraparte: 'Fornecedor Teste Fin', descricao: 'Boleto teste', valor: '685,84', vencimento: '2020-01-10',
+  });
+  assert.equal(vencida.status, 201, JSON.stringify(vencida.data));
+  assert.equal(vencida.data.conta.situacao, 'vencido');
+  assert.equal(vencida.data.conta.valor, 685.84);
+
+  const receber = await call('POST', '/api/admin/financeiro', lojaAdmin, {
+    tipo: 'receber', contraparte: 'Cliente Teste Fin', descricao: 'Encomenda', valor: 200, vencimento: '2999-01-10',
+  });
+  assert.equal(receber.status, 201);
+  assert.equal(receber.data.conta.situacao, 'a_vencer');
+
+  const semData = await call('POST', '/api/admin/financeiro', lojaAdmin, {
+    contraparte: 'Dívida Teste Fin', valor: 50,
+  });
+  assert.equal(semData.data.conta.situacao, 'sem_vencimento');
+
+  let lista = (await call('GET', '/api/admin/financeiro?situacao=pendentes', lojaAdmin)).data;
+  assert.ok(lista.totais.aPagar >= 735.84, 'total a pagar soma pendentes');
+  assert.ok(lista.totais.vencidoPagar >= 685.84, 'total vencido');
+  assert.ok(lista.totais.aReceber >= 200);
+
+  // Baixa com data e forma; segunda baixa é recusada
+  const baixa = await call('POST', `/api/admin/financeiro/${vencida.data.conta.id}/baixa`, lojaAdmin, {
+    pagoEm: hoje, valorPago: 685.84, formaPagamento: 'Pix',
+  });
+  assert.equal(baixa.status, 200, JSON.stringify(baixa.data));
+  assert.equal(baixa.data.conta.situacao, 'pago');
+  assert.equal(baixa.data.conta.pagoEm, hoje);
+  assert.equal((await call('POST', `/api/admin/financeiro/${vencida.data.conta.id}/baixa`, lojaAdmin, {})).status, 409);
+
+  lista = (await call('GET', '/api/admin/financeiro?situacao=pagos', lojaAdmin)).data;
+  assert.ok(lista.contas.some((c) => c.id === vencida.data.conta.id));
+  assert.ok(lista.totais.pagoMes >= 685.84, 'pago no mês');
+
+  // Desfazer volta a pendente/vencido; excluir some
+  const desfeita = await call('POST', `/api/admin/financeiro/${vencida.data.conta.id}/desfazer-baixa`, lojaAdmin, {});
+  assert.equal(desfeita.data.conta.situacao, 'vencido');
+  assert.equal((await call('DELETE', `/api/admin/financeiro/${semData.data.conta.id}`, lojaAdmin)).status, 200);
+  assert.equal((await call('DELETE', `/api/admin/financeiro/${receber.data.conta.id}`, lojaAdmin)).status, 200);
+  assert.equal((await call('DELETE', `/api/admin/financeiro/${vencida.data.conta.id}`, lojaAdmin)).status, 200);
+});
+
+test('financeiro integração: lançar com referência não duplica, listar pendentes e dar baixa pelo nome', async () => {
+  const chave = (await call('POST', '/api/integrations', lojaAdmin, { name: 'Integração financeiro teste', scopes: ['financeiro'] })).data.token;
+  const req = async (method, url, body) => {
+    const r = await fetch(base + url, {
+      method, headers: { 'X-Api-Key': chave, 'Content-Type': 'application/json' },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    return { status: r.status, data: await r.json().catch(() => ({})) };
+  };
+  const conta = { tipo: 'pagar', contraparte: 'SPAL Teste Fin', descricao: 'Boleto', valor: 20.65, vencimento: '2020-02-01', referencia: 'teste-fin-spal-1' };
+  const criada = await req('POST', '/api/v1/financeiro/contas', conta);
+  assert.equal(criada.status, 201, JSON.stringify(criada.data));
+  const deNovo = await req('POST', '/api/v1/financeiro/contas', conta);
+  assert.equal(deNovo.status, 200);
+  assert.equal(deNovo.data.jaExistia, true, 'referência evita duplicar');
+  assert.equal(deNovo.data.conta.id, criada.data.conta.id);
+
+  const pendentes = await req('GET', '/api/v1/financeiro');
+  assert.equal(pendentes.status, 200);
+  assert.ok(pendentes.data.contas.some((c) => c.id === criada.data.conta.id && c.situacao === 'vencido'));
+  assert.ok(pendentes.data.totais.vencidoPagar >= 20.65);
+
+  // Editar conta lançada é parcial: corrige a grafia sem mexer em valor nem vencimento
+  const editada = await req('PUT', `/api/v1/financeiro/${criada.data.conta.id}`, { fornecedor: 'SPAL Teste Fin Corrigido' });
+  assert.equal(editada.status, 200, JSON.stringify(editada.data));
+  assert.equal(editada.data.conta.contraparte, 'SPAL Teste Fin Corrigido');
+  assert.equal(editada.data.conta.valor, 20.65, 'valor não muda na edição parcial');
+  assert.equal(editada.data.conta.vencimento, '2020-02-01', 'vencimento não muda na edição parcial');
+  assert.equal(editada.data.conta.descricao, 'Boleto');
+
+  // Baixa pelo nome do fornecedor (como quando a administração diz "paguei")
+  const baixa = await req('POST', '/api/v1/financeiro/baixa', { conta: 'SPAL Teste Fin Corrigido', data: todayISO(), formaPagamento: 'Pix' });
+  assert.equal(baixa.status, 200, JSON.stringify(baixa.data));
+  assert.equal(baixa.data.conta.situacao, 'pago');
+
+  // Editar depois da baixa não apaga o histórico da baixa
+  const editadaPaga = await req('PUT', `/api/v1/financeiro/${criada.data.conta.id}`, { descricao: 'Boleto corrigido' });
+  assert.equal(editadaPaga.data.conta.descricao, 'Boleto corrigido');
+  assert.equal(editadaPaga.data.conta.situacao, 'pago', 'edição não desfaz a baixa');
+  assert.equal(editadaPaga.data.conta.pagoEm, todayISO());
+  assert.equal(editadaPaga.data.conta.valorPago, 20.65);
+  assert.equal(editadaPaga.data.conta.formaPagamento, 'Pix');
+
+  // Chave sem escopo financeiro/compras não acessa
+  const chk = (await call('POST', '/api/integrations', lojaAdmin, { name: 'Só checklist fin teste', scopes: ['checklist'] })).data.token;
+  const negado = await fetch(`${base}/api/v1/financeiro`, { headers: { 'X-Api-Key': chk } });
+  assert.equal(negado.status, 403);
+});
+
+test('financeiro: compra registrada como a pagar vira conta a pagar sem duplicar', async () => {
+  const chave = (await call('POST', '/api/integrations', lojaAdmin, { name: 'Integração compra prazo teste', scopes: ['compras'] })).data.token;
+  const post = async (url, body) => {
+    const r = await fetch(base + url, {
+      method: 'POST', headers: { 'X-Api-Key': chave, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    return { status: r.status, data: await r.json().catch(() => ({})) };
+  };
+  const compra = {
+    item: 'Item Teste Compra Prazo', quantidade: 2, precoTotal: 100, fornecedor: 'Fornecedor Prazo Teste',
+    data: todayISO(), aPagar: true, vencimento: '2999-03-01',
+  };
+  const r1 = await post('/api/v1/compras/registro', compra);
+  assert.equal(r1.status, 201, JSON.stringify(r1.data));
+  assert.ok(r1.data.contaAPagar && r1.data.contaAPagar.valor === 100, 'conta a pagar criada');
+  assert.equal(r1.data.contaAPagar.jaExistia, false);
+
+  const lista = (await call('GET', '/api/admin/financeiro?situacao=pendentes&busca=' + encodeURIComponent('Fornecedor Prazo Teste'), lojaAdmin)).data;
+  assert.equal(lista.contas.length, 1);
+  assert.equal(lista.contas[0].origem, 'compra');
+  assert.equal(lista.contas[0].vencimento, '2999-03-01');
+
+  // Relançar a mesma compra não cria outra conta
+  const r2 = await post('/api/v1/compras/registro', compra);
+  assert.equal(r2.data.contaAPagar.jaExistia, true);
+  const lista2 = (await call('GET', '/api/admin/financeiro?situacao=todos&busca=' + encodeURIComponent('Fornecedor Prazo Teste'), lojaAdmin)).data;
+  assert.equal(lista2.contas.length, 1, 'sem duplicar conta');
+});
+
+test('financeiro PF x PJ: titularidade padrão PJ, filtro, totais separados e reclassificar', async () => {
+  const pj = await call('POST', '/api/admin/financeiro', lojaAdmin, {
+    tipo: 'pagar', fornecedor: 'Fornecedor PJ Teste', descricao: 'Boleto loja', valor: 300, vencimento: '2999-04-01',
+  });
+  assert.equal(pj.status, 201, JSON.stringify(pj.data));
+  assert.equal(pj.data.conta.titularidade, 'pj', 'sem informar, nasce PJ');
+
+  const pf = await call('POST', '/api/admin/financeiro', lojaAdmin, {
+    tipo: 'pagar', titularidade: 'pf', fornecedor: 'Assinatura PF Teste', descricao: 'Streaming pessoal', valor: 44.90, vencimento: '2999-04-02',
+  });
+  assert.equal(pf.data.conta.titularidade, 'pf');
+  assert.equal(pf.data.conta.titularidadeRotulo, 'Pessoa Física (PF)');
+
+  const duv = await call('POST', '/api/admin/financeiro', lojaAdmin, {
+    tipo: 'pagar', titularidade: 'duvidoso', contraparte: 'Fornecedor Teste Titularidade', valor: 50,
+  });
+  assert.equal(duv.data.conta.titularidade, 'duvidoso');
+
+  const invalida = await call('POST', '/api/admin/financeiro', lojaAdmin, {
+    tipo: 'pagar', titularidade: 'xyz', descricao: 'Errada', valor: 10,
+  });
+  assert.equal(invalida.status, 400, 'titularidade inválida é recusada');
+
+  const soPf = (await call('GET', '/api/admin/financeiro?situacao=todos&titularidade=pf&busca=' + encodeURIComponent('PF Teste'), lojaAdmin)).data;
+  assert.equal(soPf.contas.length, 1);
+  assert.equal(soPf.contas[0].id, pf.data.conta.id);
+  assert.ok(soPf.totais.porTitularidade.pf.aPagar >= 44.90, 'total PF separado');
+  assert.ok(soPf.totais.porTitularidade.pj.aPagar >= 300, 'total PJ separado');
+  assert.ok(soPf.totais.porTitularidade.duvidoso.aPagar >= 50, 'total duvidoso separado');
+
+  // Reclassificar o duvidoso para PJ editando a conta (valor não muda)
+  const editada = await call('PUT', `/api/admin/financeiro/${duv.data.conta.id}`, lojaAdmin, {
+    tipo: 'pagar', titularidade: 'pj', contraparte: 'Fornecedor Teste Titularidade', descricao: 'Fornecedor Teste Titularidade', valor: 50,
+  });
+  assert.equal(editada.data.conta.titularidade, 'pj');
+  assert.equal(editada.data.conta.valor, 50);
+
+  // Compra PF a prazo gera conta PF; compra sem titularidade gera conta PJ
+  const chave = (await call('POST', '/api/integrations', lojaAdmin, { name: 'Integração pf pj teste', scopes: ['compras'] })).data.token;
+  const post = async (body) => {
+    const r = await fetch(base + '/api/v1/compras/registro', {
+      method: 'POST', headers: { 'X-Api-Key': chave, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    return { status: r.status, data: await r.json().catch(() => ({})) };
+  };
+  const compraPf = await post({
+    item: 'Item Teste Compra PF', quantidade: 1, precoTotal: 25, fornecedor: 'Loja PF Teste',
+    data: todayISO(), aPagar: true, vencimento: '2999-04-03', titularidade: 'pf',
+  });
+  assert.equal(compraPf.status, 201, JSON.stringify(compraPf.data));
+  assert.equal(compraPf.data.titularidade, 'pf');
+  assert.equal(compraPf.data.contaAPagar.titularidade, 'pf');
+
+  for (const id of [pj.data.conta.id, pf.data.conta.id, duv.data.conta.id]) {
+    await call('DELETE', `/api/admin/financeiro/${id}`, lojaAdmin);
+  }
+});
+
+test('financeiro compras por data: só admin, junta item e conta sem duplicar, PJ/PF separados', async () => {
+  const hoje = todayISO();
+  assert.equal((await call('GET', `/api/admin/financeiro/compras-dia?data=${hoje}`, supervisorToken)).status, 403, 'supervisor não vê compras por data');
+  assert.equal((await call('GET', `/api/admin/financeiro/compras-dia?data=${hoje}`, joao)).status, 403, 'funcionário não vê compras por data');
+  assert.equal((await call('GET', '/api/admin/financeiro/compras-dia?data=20-12-2026', lojaAdmin)).status, 400, 'data inválida é recusada');
+
+  const chave = (await call('POST', '/api/integrations', lojaAdmin, { name: 'Integração compras dia teste', scopes: ['compras', 'financeiro'] })).data.token;
+  const post = async (url, body) => {
+    const r = await fetch(base + url, {
+      method: 'POST', headers: { 'X-Api-Key': chave, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    return { status: r.status, data: await r.json().catch(() => ({})) };
+  };
+
+  // Compra de item a prazo: entra uma vez só (o item), a conta a pagar não duplica
+  const compraItem = await post('/api/v1/compras/registro', {
+    item: 'Item Teste Compras Dia', quantidade: 2, precoTotal: 100, fornecedor: 'Fornecedor Dia Teste',
+    data: hoje, aPagar: true, vencimento: '2999-05-01',
+  });
+  assert.equal(compraItem.status, 201, JSON.stringify(compraItem.data));
+
+  // Compra PF lançada direto no Financeiro, marcada como compra com data
+  const compraPf = await call('POST', '/api/admin/financeiro', lojaAdmin, {
+    tipo: 'pagar', titularidade: 'pf', fornecedor: 'Farmacia Dia Teste', descricao: 'Remedio Dia Teste',
+    valor: 40, compra: true, dataCompra: hoje,
+  });
+  assert.equal(compraPf.status, 201, JSON.stringify(compraPf.data));
+  assert.equal(compraPf.data.conta.compra, true);
+  assert.equal(compraPf.data.conta.dataCompra, hoje);
+  await call('POST', `/api/admin/financeiro/${compraPf.data.conta.id}/baixa`, lojaAdmin, { pagoEm: hoje, valorPago: 40 });
+
+  // Compra PF antiga lançada pela integração sem a marca: entra pelo dia do lançamento
+  const legada = await post('/api/v1/financeiro/contas', {
+    tipo: 'pagar', titularidade: 'pf', fornecedor: 'Mercado Dia Teste', descricao: 'PF - mercado dia teste',
+    valor: 30, referencia: 'teste-compras-dia-legada',
+  });
+  assert.equal(legada.status, 201, JSON.stringify(legada.data));
+  await post('/api/v1/financeiro/baixa', { contaId: legada.data.conta.id, data: hoje, valorPago: 30 });
+
+  // Boleto lançado no mesmo dia não é compra: fica fora da lista
+  const boleto = await post('/api/v1/financeiro/contas', {
+    tipo: 'pagar', fornecedor: 'Banco Dia Teste', descricao: 'Boleto dia teste', valor: 999,
+    referencia: 'teste-compras-dia-boleto',
+  });
+  assert.equal(boleto.status, 201, JSON.stringify(boleto.data));
+
+  const dia = (await call('GET', `/api/admin/financeiro/compras-dia?data=${hoje}`, lojaAdmin)).data;
+  assert.equal(dia.data, hoje);
+  const doItem = dia.compras.filter((c) => c.item === 'Item Teste Compras Dia');
+  assert.equal(doItem.length, 1, 'compra a prazo não duplica item + conta');
+  assert.equal(doItem[0].quantidade, 2);
+  assert.equal(doItem[0].fornecedor, 'Fornecedor Dia Teste');
+  assert.equal(doItem[0].valor, 100);
+  assert.equal(doItem[0].titularidade, 'pj');
+  const doPf = dia.compras.find((c) => c.item === 'Remedio Dia Teste');
+  assert.ok(doPf && doPf.titularidade === 'pf' && doPf.valor === 40 && doPf.situacao === 'pago', 'compra PF marcada aparece no dia');
+  const daLegada = dia.compras.find((c) => c.fornecedor === 'Mercado Dia Teste');
+  assert.ok(daLegada && daLegada.titularidade === 'pf' && daLegada.valor === 30, 'compra PF antiga da integração aparece');
+  assert.ok(!dia.compras.some((c) => c.fornecedor === 'Banco Dia Teste'), 'boleto não entra como compra');
+  assert.equal(dia.totais.qtd, dia.compras.length);
+  assert.equal(dia.totais.total, Math.round(dia.compras.reduce((s, c) => s + c.valor, 0) * 100) / 100, 'total do dia soma a lista');
+  assert.ok(dia.totais.porTitularidade.pj.total >= 100, 'total PJ separado');
+  assert.ok(dia.totais.porTitularidade.pf.total >= 70, 'total PF separado');
+
+  // Dia sem essas compras: navegar para outro dia não traz a lista de hoje
+  const outroDia = (await call('GET', '/api/admin/financeiro/compras-dia?data=2000-01-03', lojaAdmin)).data;
+  assert.equal(outroDia.compras.length, 0);
+  assert.equal(outroDia.totais.total, 0);
+
+  for (const id of [compraPf.data.conta.id, legada.data.conta.id, boleto.data.conta.id]) {
+    await call('DELETE', `/api/admin/financeiro/${id}`, lojaAdmin);
+  }
+});
+
+test('recuperação de senha: e-mail cadastrado, link de uso único e sessões encerradas', async () => {
+  const admin = (await call('POST', '/api/login', null, { company: 'loja', username: 'maria', password: 'nova-maria1' })).data.token;
+  assert.ok(admin, 'admin entra para preparar o teste');
+
+  // Usuário novo já com e-mail de recuperação (campo do cadastro)
+  const created = await call('POST', '/api/admin/users', admin, {
+    username: 'recupera', name: 'Recupera Teste', password: 'senha123', role: 'user',
+    sectors: ['cozinha'], email: 'Recupera@Exemplo.com',
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.data));
+
+  // E-mail repetido na mesma empresa é recusado
+  const dupEmail = await call('POST', '/api/admin/users', admin, {
+    username: 'outro1', name: 'Outro', password: 'senha123', role: 'user', sectors: [],
+    email: 'recupera@exemplo.com',
+  });
+  assert.equal(dupEmail.status, 409, JSON.stringify(dupEmail.data));
+
+  // E-mail inválido é recusado
+  const badEmail = await call('POST', '/api/admin/users', admin, {
+    username: 'outro2', name: 'Outro', password: 'senha123', role: 'user', sectors: [], email: 'nao-e-email',
+  });
+  assert.equal(badEmail.status, 400);
+
+  const companies = await call('GET', '/api/companies', null);
+  assert.equal(companies.data.passwordRecovery, true, 'tela sabe que o envio está configurado');
+
+  // Conta que não existe: mesma resposta genérica e nenhum e-mail
+  const beforeCount = sentEmails.length;
+  const ghost = await call('POST', '/api/forgot-password', null, { company: 'loja', identifier: 'ninguem' });
+  assert.equal(ghost.status, 200);
+  assert.match(ghost.data.message, /Se houver uma conta/);
+  assert.equal(sentEmails.length, beforeCount, 'não envia para conta inexistente');
+
+  // Pedido pelo usuário: envia para o e-mail cadastrado (normalizado)
+  const asked = await call('POST', '/api/forgot-password', null, { company: 'loja', identifier: 'recupera' });
+  assert.equal(asked.status, 200);
+  assert.equal(asked.data.message, ghost.data.message, 'resposta idêntica, não revela cadastro');
+  assert.equal(sentEmails.length, beforeCount + 1);
+  const mail = sentEmails[sentEmails.length - 1];
+  assert.equal(mail.to, 'recupera@exemplo.com');
+  const token = decodeURIComponent(mail.text.match(/redefinir=([^\s]+)/)[1]);
+  assert.ok(token.length >= 30, 'token longo no link');
+
+  // Sessão aberta antes da redefinição
+  const session = (await call('POST', '/api/login', null, { company: 'loja', username: 'recupera', password: 'senha123' })).data.token;
+  assert.equal((await call('GET', '/api/me', session)).status, 200);
+
+  // Senha curta é recusada sem gastar o token
+  const short = await call('POST', '/api/reset-password', null, { token, new: '123' });
+  assert.equal(short.status, 400);
+
+  // Redefine de verdade
+  const reset = await call('POST', '/api/reset-password', null, { token, new: 'novasenha9' });
+  assert.equal(reset.status, 200, JSON.stringify(reset.data));
+
+  // Token não pode ser reutilizado
+  const reuse = await call('POST', '/api/reset-password', null, { token, new: 'outrasenha9' });
+  assert.equal(reuse.status, 400);
+
+  // Sessão antiga caiu; senha antiga não entra; a nova entra
+  assert.equal((await call('GET', '/api/me', session)).status, 401);
+  assert.equal((await call('POST', '/api/login', null, { company: 'loja', username: 'recupera', password: 'senha123' })).status, 401);
+  const relogin = await call('POST', '/api/login', null, { company: 'loja', username: 'recupera', password: 'novasenha9' });
+  assert.equal(relogin.status, 200);
+  assert.equal(relogin.data.user.email, 'recupera@exemplo.com');
+});
+
+test('recuperação de senha: pedido pelo e-mail, token vencido e troca do próprio e-mail', async () => {
+  // Pedido informando o e-mail (sem empresa) também envia
+  const beforeCount = sentEmails.length;
+  const asked = await call('POST', '/api/forgot-password', null, { company: '', identifier: 'recupera@exemplo.com' });
+  assert.equal(asked.status, 200);
+  assert.equal(sentEmails.length, beforeCount + 1);
+  const token = decodeURIComponent(sentEmails[sentEmails.length - 1].text.match(/redefinir=([^\s]+)/)[1]);
+
+  // Token vencido não redefine
+  await pool.query("UPDATE password_resets SET expires_at = now() - interval '1 minute' WHERE used_at IS NULL");
+  const expired = await call('POST', '/api/reset-password', null, { token, new: 'novasenha8' });
+  assert.equal(expired.status, 400);
+  assert.match(expired.data.error, /venceu/);
+
+  // Trocar o próprio e-mail exige a senha atual
+  const me = (await call('POST', '/api/login', null, { company: 'loja', username: 'recupera', password: 'novasenha9' })).data.token;
+  const wrongPass = await call('POST', '/api/me/email', me, { email: 'novo@exemplo.com', current: 'errada' });
+  assert.equal(wrongPass.status, 400);
+  const changed = await call('POST', '/api/me/email', me, { email: 'Novo@Exemplo.com', current: 'novasenha9' });
+  assert.equal(changed.status, 200, JSON.stringify(changed.data));
+  assert.equal(changed.data.email, 'novo@exemplo.com');
+  const meAfter = await call('GET', '/api/me', me);
+  assert.equal(meAfter.data.user.email, 'novo@exemplo.com');
+});
+
+test('mensagem de acesso: botão nos usuários monta texto pronto sem senha, com copiar/WhatsApp', async () => {
+  const fs = require('fs');
+  const path = require('path');
+  const appJs = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+  // Botão por usuário na aba Usuários (aba que só administrador tem)
+  assert.match(appJs, /data-act="accessMsg"/);
+  assert.match(appJs, /Mensagem de acesso/);
+  assert.match(appJs, /if \(user\.role === 'admin'\) \{[^}]*\['users', 'Usuários'/s, 'aba Usuários só para administrador');
+  // Texto pronto: link, empresa, usuário, instalar na tela de início e esqueci a senha
+  assert.match(appJs, /location\.origin/);
+  assert.match(appJs, /Em Empresa, selecione:/);
+  assert.match(appJs, /Em Usuário, digite:/);
+  assert.match(appJs, /Adicionar à Tela de Início/);
+  assert.match(appJs, /Instalar app/);
+  assert.match(appJs, /Esqueceu a senha\?/);
+  // Nunca inclui a senha da pessoa na mensagem
+  const fn = appJs.slice(appJs.indexOf('function accessMessage'), appJs.indexOf('function openAccessModal'));
+  assert.ok(!/u\.password|passwordHash|senha:/.test(fn), 'mensagem não leva a senha');
+  assert.match(fn, /não vai nesta mensagem/);
+  // Copiar, compartilhar e WhatsApp com texto pronto; sem celular, só copiar/compartilhar
+  assert.match(appJs, /copyAccessMsg/);
+  assert.match(appJs, /shareAccessMsg/);
+  assert.match(appJs, /wa\.me\/\$\{full\}\?text=\$\{encodeURIComponent\(S\.accessMsg\.text\)\}/);
+  assert.match(appJs, /Sem celular cadastrado: copie ou compartilhe/);
+});
+
+
+test('ajuda escondida: botão discreto abre abas de explicação fechadas por padrão', async () => {
+  const fs = require('fs');
+  const path = require('path');
+  const appJs = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+  const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'style.css'), 'utf8');
+  // Botão discreto no topo, para todos os usuários logados; ajuda só abre ao tocar
+  assert.match(appJs, /class="help-btn[^"]*" data-act="help"/);
+  assert.match(appJs, /❓ Ajuda/);
+  assert.match(appJs, /ajuda: viewHelp/);
+  assert.match(appJs, /helpBack/);
+  // Abas que abrem e fecham (accordion), uma por vez, fechadas por padrão
+  assert.match(appJs, /<details class="help-acc" name="ajuda"/);
+  assert.match(appJs, /S\.helpOpen = null/);
+  assert.ok(!/helpOpen: 0/.test(appJs), 'nenhum assunto nasce aberto');
+  assert.match(css, /\.help-acc summary/);
+  assert.match(css, /\.help-btn/);
+  // Assuntos pedidos: entrada/empresa, compras, financeiro, estoque, fichas/CMV,
+  // presença, tarefas, câmara, usuários e perfis
+  for (const titulo of [
+    'Entrar e selecionar a empresa', 'Meu dia e tarefas', 'Checklist do dia',
+    'Lista de compras e baixa', 'Estoque e preços dos itens', 'Câmara fria: temperatura',
+    'Presença da equipe', 'Fichas técnicas', 'Resultado e preços: CMV e preço ideal',
+    'Financeiro: PF, PJ e boletos', 'Compras por data',
+    'Usuários e mensagem de acesso', 'O que cada perfil vê',
+  ]) {
+    assert.ok(appJs.includes(titulo), `ajuda tem o assunto: ${titulo}`);
+  }
+  // Parte de administrador marcada, sem valor nem dado de empresa na ajuda
+  assert.match(appJs, /só administradores/);
+  const help = appJs.slice(appJs.indexOf('const HELP_SECTIONS'), appJs.indexOf('function viewHelp'));
+  assert.ok(!/R\$/.test(help), 'ajuda não mostra valores');
+});
+
+test('financeiro: abre em PJ e compras por data só da aba aberta, sem misturar PF/PJ', async () => {
+  const fs = require('fs');
+  const path = require('path');
+  const appJs = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+  // Abrir o Financeiro volta para Pessoa Jurídica, em primeiro plano, nas Contas
+  assert.match(appJs, /tab === 'financeiro' && S\.tab !== 'financeiro'/);
+  assert.match(appJs, /S\.finFilter\.titularidade = 'pj'/);
+  // Compras por data filtra pela titularidade da aba e não soma as outras
+  const compras = appJs.slice(appJs.indexOf('function viewComprasDia'), appJs.indexOf('function viewFinanceiro'));
+  assert.match(compras, /filter\(\(c\) => \(c\.titularidade \|\| 'pj'\) === key\)/);
+  assert.ok(!compras.includes("bloco('pf'"), 'compras não monta bloco PF dentro da aba PJ');
+  assert.ok(!compras.includes('d.totais?.total'), 'compras não mostra total somado PJ+PF');
+  // Abas PJ/PF ficam acima do painel; Contas/Compras dentro do painel da aba
+  const fin = appJs.slice(appJs.indexOf('function viewFinanceiro'), appJs.indexOf('function finForm'));
+  assert.ok(fin.indexOf('fin-abas') < fin.indexOf('finViewSwitch()'), 'abas PJ/PF no topo');
+  assert.ok(fin.indexOf('finViewSwitch()') < fin.indexOf('viewComprasDia()'), 'compras dentro da aba aberta');
+});
+
+test('vendas e repasse por canal/turno: só admin PJ, repasse iFood vira a receber sem duplicar, hipótese marcada', async () => {
+  const hoje = todayISO();
+  await call('PUT', '/api/admin/fichas/config', lojaAdmin, { descontoIfoodPct: 23, confirmado: false });
+  assert.equal((await call('GET', `/api/admin/vendas?data=${hoje}`, supervisorToken)).status, 403, 'supervisor não vê vendas');
+  // iFood com repasse real: bruto separado do líquido, conta a receber PJ criada uma vez
+  const v1 = await call('POST', '/api/admin/vendas', lojaAdmin, {
+    data: hoje, canal: 'ifood', turno: 'janta', bruto: 1000, pedidos: 20, liquido: 770, dataRepasse: hoje,
+  });
+  assert.equal(v1.status, 201, JSON.stringify(v1.data));
+  assert.equal(v1.data.venda.descontoRealPct, 23);
+  assert.ok(v1.data.venda.contaReceberId, 'repasse real gera conta a receber');
+  const fin1 = (await call('GET', '/api/admin/financeiro?situacao=todos&titularidade=pj&busca=Repasse%20iFood', lojaAdmin)).data;
+  const contasRepasse = fin1.contas.filter((c) => c.id === v1.data.venda.contaReceberId);
+  assert.equal(contasRepasse.length, 1);
+  assert.equal(contasRepasse[0].valor, 770);
+  assert.equal(contasRepasse[0].titularidade, 'pj');
+  // Editar o líquido atualiza a mesma conta, sem duplicar
+  const edit = await call('PUT', `/api/admin/vendas/${v1.data.venda.id}`, lojaAdmin, { liquido: 760 });
+  assert.equal(edit.status, 200, JSON.stringify(edit.data));
+  assert.equal(edit.data.venda.contaReceberId, v1.data.venda.contaReceberId);
+  const fin2 = (await call('GET', '/api/admin/financeiro?situacao=todos&titularidade=pj', lojaAdmin)).data;
+  assert.equal(fin2.contas.filter((c) => c.id === v1.data.venda.contaReceberId)[0].valor, 760);
+  // iFood sem repasse: líquido é estimativa pela hipótese, sem conta a receber
+  const v2 = await call('POST', '/api/admin/vendas', lojaAdmin, {
+    data: hoje, canal: 'ifood', turno: 'almoco', bruto: 500, pedidos: 10,
+  });
+  assert.equal(v2.status, 201);
+  assert.equal(v2.data.venda.liquido, null);
+  assert.equal(v2.data.venda.liquidoEstimado, 385);
+  assert.equal(v2.data.venda.contaReceberId, null);
+  // WhatsApp/balcão entram no bruto por canal e turno, sem repasse inventado
+  await call('POST', '/api/admin/vendas', lojaAdmin, { data: hoje, canal: 'whatsapp', turno: 'janta', bruto: 300, pedidos: 6, liquido: 300 });
+  const dia = (await call('GET', `/api/admin/vendas?data=${hoje}`, lojaAdmin)).data;
+  assert.equal(dia.totais.bruto, 1800);
+  assert.equal(dia.totais.pedidos, 36);
+  assert.equal(dia.porCanal.ifood.bruto, 1500);
+  assert.equal(dia.porTurno.janta.bruto, 1300);
+  assert.equal(dia.porTurno.almoco.bruto, 500);
+  assert.ok(dia.avisoDesconto.includes('hipótese'), 'hipótese de desconto marcada');
+  // Fechamento do dia simples
+  const fech = await call('POST', '/api/admin/vendas/fechamento', lojaAdmin, { data: hoje });
+  assert.equal(fech.data.fechamento.fechado, true);
+  const reab = await call('DELETE', `/api/admin/vendas/fechamento?data=${hoje}`, lojaAdmin);
+  assert.equal(reab.data.fechamento.fechado, false);
+  // Limpeza: excluir vendas remove a conta a receber ainda não recebida
+  for (const v of dia.vendas) await call('DELETE', `/api/admin/vendas/${v.id}`, lojaAdmin);
+  const fin3 = (await call('GET', '/api/admin/financeiro?situacao=todos&titularidade=pj', lojaAdmin)).data;
+  assert.ok(!fin3.contas.some((c) => c.id === v1.data.venda.contaReceberId), 'conta do repasse sai junto');
+});
+
+test('vendas Saipos/Anota Ai pela integracao: plataforma/unidade/pagamento/taxas e referencia sem duplicar', async () => {
+  const hoje = todayISO();
+  const chave = (await call('POST', '/api/integrations', lojaAdmin, { name: 'Integração vendas', scopes: ['financeiro'] })).data.token;
+  const api = async (method, url, body) => {
+    const res = await fetch(base + url, { method, headers: { 'X-Api-Key': chave, 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+    return { status: res.status, data: await res.json().catch(() => ({})) };
+  };
+  const ref = `saipos:${hoje}:loja-centro:janta:balcao`;
+  const v1 = await api('POST', '/api/v1/vendas', { data: hoje, plataforma: 'Saipos', unidade: 'Loja Centro', canal: 'balcao', turno: 'janta', bruto: 1000, pedidos: 20, taxas: 30, descontos: 10, liquido: 960, formaPagamento: 'Pix', referencia: ref });
+  assert.equal(v1.status, 201, JSON.stringify(v1.data));
+  assert.equal(v1.data.venda.plataforma, 'saipos');
+  assert.equal(v1.data.venda.unidade, 'loja-centro');
+  assert.equal(v1.data.venda.ticketMedio, 50);
+  assert.equal(v1.data.venda.contaReceberId, null, 'sem gerarContaReceber nao cria conta');
+  const v2 = await api('POST', '/api/v1/vendas', { data: hoje, plataforma: 'saipos', unidade: 'loja-centro', canal: 'balcao', turno: 'janta', bruto: 1100, pedidos: 22, taxas: 33, liquido: 1067, formaPagamento: 'Pix', referencia: ref });
+  assert.equal(v2.status, 200);
+  assert.equal(v2.data.jaExistia, true);
+  assert.equal(v2.data.venda.id, v1.data.venda.id, 'reimportar atualiza, nao duplica');
+  const dia = (await api('GET', `/api/v1/vendas?data=${hoje}`)).data;
+  assert.equal(dia.vendas.filter((v) => v.referencia === ref).length, 1);
+  assert.equal(dia.porPlataforma.saipos.bruto, 1100);
+  assert.equal(dia.porUnidade['loja-centro'].bruto, 1100);
+  assert.equal(dia.totais.taxas, 33);
+  await call('DELETE', `/api/admin/vendas/${v1.data.venda.id}`, lojaAdmin);
+});
+
+test('abastecer ficha guiado das primeiras fichas, custo de embalagem e alerta de CMV', async () => {
+  // Ficha própria com embalagem por porção, criada nesta empresa de teste
+  const embItem = (await call('POST', '/api/admin/items', lojaAdmin, {
+    sector: 'cozinha', kind: 'estoque', name: 'Pote guiado teste', unit: 'unidade', category: 'embalagens',
+  })).data;
+  const ingItem = (await call('POST', '/api/admin/items', lojaAdmin, {
+    sector: 'cozinha', kind: 'estoque', name: 'Ingrediente guiado teste', unit: 'kg',
+  })).data;
+  const fichaCriada = await call('POST', '/api/admin/fichas', lojaAdmin, {
+    name: 'AAA Prato guiado teste',
+    ingredients: [
+      { itemId: ingItem.id, qtyNum: 1, qtyUnit: 'kg' },
+      { itemId: embItem.id, qtyNum: 1, qtyUnit: 'unidade', perPortion: true },
+    ],
+  });
+  assert.equal(fichaCriada.status, 201, JSON.stringify(fichaCriada.data));
+  const guiado = (await call('GET', '/api/fichas/guiado', lojaAdmin)).data;
+  assert.ok(guiado.principais.length >= 1 && guiado.principais.length <= 5, 'até 5 primeiras fichas');
+  assert.ok(guiado.principais.every((x) => x.ficha && Array.isArray(x.ficha.faltas)), 'faltas mostradas sem inventar');
+  assert.ok(guiado.embalagens.some((e) => e.itemId === embItem.id), 'embalagem da ficha listada');
+  // Custo de embalagem informado pela administração entra e sai do sem custo
+  const salvo = await call('PUT', `/api/admin/fichas/embalagens/${embItem.id}/custo`, lojaAdmin, { custo: '0,35' });
+  assert.equal(salvo.status, 200, JSON.stringify(salvo.data));
+  assert.equal(salvo.data.embalagem.custo, 0.35);
+  const guiado2 = (await call('GET', '/api/fichas/guiado', lojaAdmin)).data;
+  assert.equal(guiado2.embalagens.find((e) => e.itemId === embItem.id).semCusto, false);
+  // Abastecer guiado salva quantidade/rendimento/preço sem apagar a ficha
+  const principal = guiado2.principais.find((x) => x.ficha.id === fichaCriada.data.id);
+  assert.ok(principal, 'ficha criada aparece no guiado');
+  const f = principal.ficha;
+  const r = await call('PUT', `/api/admin/fichas/${f.id}/guiado`, lojaAdmin, {
+    ingredients: f.ingredients.map((i) => ({ itemId: i.itemId, qtyNum: i.qtyNum || 1, qtyUnit: i.qtyUnit || i.itemUnit || 'unidade', perPortion: i.perPortion })),
+    yieldQty: 10, yieldUnit: 'litro', portionQty: 500, portionUnit: 'ml',
+    salePrice: 10, salePriceIfood: 0, cmvTarget: 30,
+  });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  const depois = r.data.guiado.principais.find((x) => x.chave === principal.chave).ficha;
+  assert.equal(depois.salePrice, 10);
+  assert.ok(Array.isArray(depois.alertasCmv), 'alerta de CMV calculado');
+});
+
+test('embalagem: contagem física separada, teto semanal e trava de compra acima do teto', async () => {
+  const admin = lojaAdmin;
+  const hoje = todayISO();
+  const antes = (await call('GET', `/api/embalagem?data=${hoje}`, admin)).data;
+  assert.ok(antes.itens.length >= 1, 'itens de embalagem listados');
+  const item = antes.itens[0];
+  // Teto baixo: compra acima trava antes de registrar
+  const teto = await call('PUT', '/api/admin/embalagem/teto', admin, { tetoSemanal: 10 });
+  assert.equal(teto.status, 200, JSON.stringify(teto.data));
+  assert.equal(teto.data.tetoSemanal, 10);
+  const travada = await call('POST', `/api/admin/items/${item.itemId}/compra`, admin, {
+    quantidade: 10, precoTotal: 50, fornecedor: 'Teste teto',
+  });
+  assert.equal(travada.status, 409, JSON.stringify(travada.data));
+  assert.match(travada.data.error, /acima do teto semanal/);
+  assert.match(travada.data.error, /aprovação de um administrador/);
+  // Com aprovação de administrador, registra
+  const aprovada = await call('POST', `/api/admin/items/${item.itemId}/compra`, admin, {
+    quantidade: 10, precoTotal: 50, fornecedor: 'Teste teto', aprovadoAdmin: true,
+  });
+  assert.equal(aprovada.status, 201, JSON.stringify(aprovada.data));
+  assert.equal(aprovada.data.embalagemTrava.acimaDoTeto, true);
+  // Supervisor não define teto
+  assert.equal((await call('PUT', '/api/admin/embalagem/teto', supervisorToken, { tetoSemanal: 999 })).status, 403);
+  // Contagem física separada: contar não muda o estoque do sistema
+  const meio = (await call('GET', `/api/embalagem?data=${hoje}`, admin)).data;
+  const sistemaAntes = meio.itens.find((i) => i.itemId === item.itemId).estoqueSistema;
+  const contagem = await call('POST', '/api/embalagem/contagem', admin, {
+    data: hoje, contagens: [{ itemId: item.itemId, quantidadeFisica: sistemaAntes + 3 }],
+  });
+  assert.equal(contagem.status, 201, JSON.stringify(contagem.data));
+  assert.equal(contagem.data.contagens[0].diferenca, 3);
+  const depois = (await call('GET', `/api/embalagem?data=${hoje}`, admin)).data;
+  const itemDepois = depois.itens.find((i) => i.itemId === item.itemId);
+  assert.equal(itemDepois.estoqueSistema, sistemaAntes, 'contagem não muda estoque do sistema');
+  assert.equal(itemDepois.contagemFisica, sistemaAntes + 3);
+  assert.equal(itemDepois.diferenca, 3);
+  assert.ok(depois.gastoSemana >= 50, 'gasto da semana soma a compra aprovada');
+  // Ajuste do estoque para a contagem só com administrador pedindo
+  const ajuste = await call('POST', '/api/embalagem/contagem', admin, {
+    data: hoje, ajustarEstoque: true,
+    contagens: [{ itemId: item.itemId, quantidadeFisica: sistemaAntes + 3 }],
+  });
+  assert.equal(ajuste.status, 201);
+  const final = (await call('GET', `/api/embalagem?data=${hoje}`, admin)).data;
+  assert.equal(final.itens.find((i) => i.itemId === item.itemId).estoqueSistema, sistemaAntes + 3);
+  // Remove o teto para não travar compras futuras de outros testes/uso
+  const semTeto = await call('PUT', '/api/admin/embalagem/teto', admin, { tetoSemanal: null });
+  assert.equal(semTeto.data.tetoSemanal, null);
+});
