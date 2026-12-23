@@ -2537,3 +2537,113 @@ test('embalagem: contagem física separada, teto semanal e trava de compra acima
   const semTeto = await call('PUT', '/api/admin/embalagem/teto', admin, { tetoSemanal: null });
   assert.equal(semTeto.data.tetoSemanal, null);
 });
+
+let perdaCopoId;
+let perdaAnaId;
+
+test('perdas: equipe lança com valor manual, calculado pelo custo e sem valor; cada um vê só os próprios', async () => {
+  // Usuários próprios deste teste (joao/ana mudam de senha/estado em testes anteriores)
+  await call('POST', '/api/admin/users', lojaAdmin, {
+    username: 'perda1', name: 'Perda Um', password: 'perda123', role: 'user', sectors: ['cozinha'],
+  });
+  await call('POST', '/api/admin/users', lojaAdmin, {
+    username: 'perda2', name: 'Perda Dois', password: 'perda123', role: 'user', sectors: ['recepcao'],
+  });
+  joao = (await call('POST', '/api/login', null, { company: 'loja', username: 'perda1', password: 'perda123' })).data.token;
+  ana = (await call('POST', '/api/login', null, { company: 'loja', username: 'perda2', password: 'perda123' })).data.token;
+  assert.ok(joao && ana);
+
+  // Texto livre com valor manual
+  const copo = await call('POST', '/api/losses', joao, {
+    description: 'Copo quebrado', quantity: 1, unit: 'un', reason: 'quebra', totalValue: 15,
+  });
+  assert.equal(copo.status, 201, JSON.stringify(copo.data));
+  assert.equal(copo.data.loss.totalValue, 15);
+  assert.equal(copo.data.loss.valueSource, 'manual');
+  perdaCopoId = copo.data.loss.id;
+
+  // Item com custo por kg: 300 g calcula pelo custo (300 g de R$ 40/kg = R$ 12)
+  const costela = await call('POST', '/api/admin/items', lojaAdmin, {
+    sector: 'cozinha', kind: 'estoque', name: 'Osso de costela (teste perda)', days: [0, 1, 2, 3, 4, 5, 6], unit: 'kg', cost: 40,
+  });
+  assert.equal(costela.status, 201, JSON.stringify(costela.data));
+  const itemId = (await call('GET', '/api/losses', joao)).data.items
+    .find((i) => i.name === 'Osso de costela (teste perda)').id;
+  const osso = await call('POST', '/api/losses', joao, {
+    itemId, quantity: 300, unit: 'g', reason: 'erro_preparo',
+  });
+  assert.equal(osso.status, 201, JSON.stringify(osso.data));
+  assert.equal(osso.data.loss.description, 'Osso de costela (teste perda)');
+  assert.equal(osso.data.loss.totalValue, 12);
+  assert.equal(osso.data.loss.valueSource, 'custo_item');
+
+  // Unidade incompatível com o custo (item por kg, perda em unidade) e sem valor manual: fica sem valor
+  const incompativel = await call('POST', '/api/losses', joao, {
+    itemId, quantity: 2, unit: 'un', reason: 'outro',
+  });
+  assert.equal(incompativel.status, 201);
+  assert.equal(incompativel.data.loss.totalValue, null);
+  assert.equal(incompativel.data.loss.valueSource, 'sem_valor');
+
+  // Ana lança a dela; não vê as do João, e o João não vê a dela
+  const batata = await call('POST', '/api/losses', ana, {
+    description: 'Batata frita de pedido errado', quantity: '0,3', unit: 'kg', reason: 'erro_pedido', totalValue: 5,
+  });
+  assert.equal(batata.status, 201, JSON.stringify(batata.data));
+  assert.equal(batata.data.loss.quantity, 0.3);
+  perdaAnaId = batata.data.loss.id;
+  const listaAna = (await call('GET', '/api/losses', ana)).data;
+  assert.ok(listaAna.losses.some((l) => l.id === perdaAnaId));
+  assert.ok(!listaAna.losses.some((l) => l.id === perdaCopoId), 'funcionário não vê perda de outro');
+  assert.equal(listaAna.summary, null, 'funcionário não vê relatório financeiro');
+  const listaJoao = (await call('GET', '/api/losses', joao)).data;
+  assert.ok(!listaJoao.losses.some((l) => l.id === perdaAnaId));
+
+  // Supervisor é tratado como funcionário em perdas: só os próprios
+  const sup = await call('POST', '/api/losses', supervisorToken, {
+    description: 'Garrafa caiu (supervisor)', quantity: 1, unit: 'un', reason: 'queda', totalValue: 8,
+  });
+  assert.equal(sup.status, 201, JSON.stringify(sup.data));
+  const listaSup = (await call('GET', '/api/losses', supervisorToken)).data;
+  assert.ok(listaSup.losses.every((l) => l.id === sup.data.loss.id), 'supervisor só vê as próprias perdas');
+  assert.equal(listaSup.summary, null);
+  assert.equal((await call('DELETE', `/api/losses/${sup.data.loss.id}`, supervisorToken)).status, 200);
+
+  // Validações e superadmin fora da empresa
+  assert.equal((await call('POST', '/api/losses', joao, { description: 'X', quantity: 0, unit: 'un', reason: 'quebra' })).status, 400);
+  assert.equal((await call('POST', '/api/losses', joao, { description: 'X', quantity: -1, unit: 'un', reason: 'quebra' })).status, 400);
+  assert.equal((await call('POST', '/api/losses', joao, { description: 'X', quantity: 1, unit: 'un', reason: 'roubo' })).status, 400);
+  assert.equal((await call('POST', '/api/losses', joao, { description: 'X', quantity: 1, unit: 'litro', reason: 'quebra' })).status, 400);
+  assert.equal((await call('POST', '/api/losses', joao, { quantity: 1, unit: 'un', reason: 'quebra' })).status, 400, 'sem descrição e sem item');
+  assert.equal((await call('GET', '/api/losses', superToken)).status, 403);
+});
+
+test('perdas: administrador vê todos, relatório semanal/mensal soma, corrige valor e exclusões respeitam o dono', async () => {
+  const admin = (await call('GET', '/api/losses', lojaAdmin)).data;
+  assert.ok(admin.losses.some((l) => l.id === perdaCopoId));
+  assert.ok(admin.losses.some((l) => l.id === perdaAnaId), 'admin vê perda de toda a equipe');
+  // Semana e mês atuais: copo 15 + osso 12 + batata 5 = 32; 1 lançamento sem valor fora da soma
+  assert.equal(admin.summary.week.total, 32);
+  assert.equal(admin.summary.month.total, 32);
+  assert.equal(admin.summary.week.count, 4);
+  assert.equal(admin.summary.week.withoutValue, 1);
+  assert.equal(admin.summary.byItem[0].label, 'Copo quebrado');
+  assert.ok(admin.summary.byReason.some((r) => r.label === 'Erro de pedido' && r.total === 5));
+  assert.ok(admin.summary.byPerson.some((r) => r.total === 27), 'quem lançou copo + osso soma 27');
+
+  // Corrigir valor: só administrador
+  const semValor = admin.losses.find((l) => l.totalValue == null);
+  assert.equal((await call('PATCH', `/api/losses/${semValor.id}`, joao, { totalValue: 20 })).status, 403);
+  const corrigido = await call('PATCH', `/api/losses/${semValor.id}`, lojaAdmin, { totalValue: 20 });
+  assert.equal(corrigido.status, 200, JSON.stringify(corrigido.data));
+  assert.equal(corrigido.data.loss.totalValue, 20);
+  const depois = (await call('GET', '/api/losses', lojaAdmin)).data;
+  assert.equal(depois.summary.month.total, 52);
+  assert.equal(depois.summary.month.withoutValue, 0);
+
+  // Excluir: funcionário não exclui o de outro; exclui o próprio; admin exclui qualquer um
+  assert.equal((await call('DELETE', `/api/losses/${perdaAnaId}`, joao)).status, 404);
+  assert.equal((await call('DELETE', `/api/losses/${perdaCopoId}`, joao)).status, 200);
+  assert.ok(!(await call('GET', '/api/losses', joao)).data.losses.some((l) => l.id === perdaCopoId));
+  assert.equal((await call('DELETE', `/api/losses/${perdaAnaId}`, lojaAdmin)).status, 200);
+});

@@ -34,6 +34,10 @@ e sem fornecedor — use, ajuste ou crie a empresa sem modelo.
   repasse por canal e turno.
 - **Embalagem**: contagem física, teto semanal de gasto e trava de compra
   acima do teto.
+- **Perdas e desperdícios**: toda a equipe lança (quebra, erro de pedido,
+  vencido, erro de preparo, queda); o valor sai do custo do item ou de
+  estimativa manual, e o administrador acompanha o total financeiro da
+  semana e do mês, com ranking de itens, motivos e pessoas.
 - **Ajuda** dentro do sistema e mensagem de acesso pronta para cada funcionário.
 - **Log de usuários**: login, marcações, compras, cadastros, alterações de senha.
 

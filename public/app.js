@@ -69,6 +69,9 @@ const ACTION_LABELS = {
   venda_registrada: 'Registrou venda/repasse',
   venda_editada: 'Editou venda/repasse',
   venda_excluida: 'Excluiu venda/repasse',
+  perda_lancada: 'Lançou perda/desperdício',
+  perda_excluida: 'Excluiu lançamento de perda',
+  perda_valor_corrigido: 'Corrigiu valor de perda',
   dia_fechado: 'Fechou o dia (vendas)',
   dia_reaberto: 'Reabriu o dia (vendas)',
 };
@@ -103,6 +106,7 @@ const S = {
   producao: null, // produção planejada do dia escolhido
   prodDate: null, // data da produção (padrão: amanhã)
   notices: null, // gestor: avisos e quem leu
+  losses: null, // perdas e desperdícios (próprios; admin vê todos + relatório)
   // Abas agrupadas: qual tela está aberta dentro de cada aba
   sub: { checklist: 'checklist', items: 'itens', reports: 'relatorios', logs: 'logs', taskView: 'pessoa' },
   camView: 'hoje', // câmara fria: hoje | producao | manut
@@ -218,6 +222,9 @@ async function loadTab(tab = S.tab) {
       break;
     case 'questionarios':
       S.forms = await api('GET', '/api/forms');
+      break;
+    case 'perdas':
+      S.losses = await api('GET', '/api/losses');
       break;
     case 'purchases': {
       const [pedidos, comprados] = await Promise.all([
@@ -371,13 +378,14 @@ function tabsFor(user) {
       ['hoje', 'Meu dia', '☀️'],
       ['checklist', 'Checklist', '✅'],
       ['purchases', 'Compras', '🛒'],
+      ['perdas', 'Perdas', '🗑️'],
       ['account', 'Conta', '👤'],
     ];
   }
   // admin e supervisor: primeiro "Meu dia" (a própria lista); as demais abas dependem das permissões
   const tabs = [['hoje', 'Meu dia', '☀️']];
   if (hasPerm('tarefas', user)) tabs.push(['painel', 'Gestão', '🚨']);
-  tabs.push(['checklist', 'Checklist', '✅'], ['purchases', 'Compras', '🛒']);
+  tabs.push(['checklist', 'Checklist', '✅'], ['purchases', 'Compras', '🛒'], ['perdas', 'Perdas', '🗑️']);
   if (hasPerm('itens', user)) tabs.push(['items', 'Itens', '🧩']);
   if (hasPerm('relatorios', user)) tabs.push(['reports', 'Relatórios', '📊']);
   if (user.role === 'admin') {
@@ -1044,6 +1052,7 @@ const HOWTO = {
   users: 'Cadastre as pessoas e escolha o cargo. Funcionário faz o checklist. Supervisor e administrador podem gerenciar, conforme as permissões marcadas. No botão Mensagem de acesso de cada usuário, você copia ou manda no WhatsApp a mensagem pronta de como a pessoa entra no sistema (sem a senha dela).',
   logs: 'Histórico do que foi feito no sistema, com data e pessoa. Use para conferir quem fez cada coisa.',
   financeiro: 'Abas de formulário: Pessoa Jurídica (PJ, a primeira, que abre) mostra somente as coisas da loja; mudando para a aba Pessoa Física (PF), muda tudo, com o mesmo estilo, só com as coisas pessoais; o que ainda não foi classificado fica na aba Duvidoso, sem misturar nas duas. A data inicial e a data final já vêm preenchidas com hoje: toque em Filtrar para listar os pagamentos efetuados e os recebimentos do período, com o total gasto e o total recebido — assim dá para ver o que já foi pago hoje e quanto foi. Contas a pagar, Contas a receber e Vencidos e atrasados (em vermelho) continuam mostrando as contas em aberto da aba, com filtro por mês e busca. Só administradores veem esta tela. Toque em ✓ para dar baixa quando pagar ou receber, e em ✎ para editar ou reclassificar. No botão Compras por data, dentro do Financeiro, você escolhe o dia (hoje já vem selecionado, com Anterior e Seguinte para navegar) e vê tudo que foi comprado naquele dia só da aba aberta (PJ ou PF), item por item, com fornecedor, quantidade, valor e o total do dia daquela aba, sem misturar com a outra. No botão Vendas e repasse, só na aba Pessoa Jurídica, registre a venda do dia por canal (iFood, Anota Aí, WhatsApp, balcão) e turno (almoço/janta): venda bruta separada do repasse líquido. Repasse real do iFood informado vira conta a receber PJ sem duplicar; sem informar, o líquido aparece como estimativa pela hipótese de desconto, marcada. Ao conferir o dia, toque em Fechar o dia.',
+  perdas: 'Lance tudo que foi perdido ou desperdiçado: copo quebrado, osso de costela, batata de pedido errado. Escolha o item do estoque se ele estiver cadastrado (o valor é calculado pelo custo dele) ou escreva o que foi e informe o valor estimado, se souber. Você vê os seus lançamentos e pode excluir os seus; o administrador vê todos e o total financeiro da semana e do mês.',
   account: 'Aqui você troca a sua senha, cadastra o CNPJ próprio da empresa (administrador) e o e-mail de recuperação: se esquecer a senha, na tela de entrada toque em "Esqueci minha senha" e o link para criar uma nova chega nesse e-mail.',
 };
 
@@ -1089,6 +1098,11 @@ const HELP_SECTIONS = [
     'Cada compra registrada soma a quantidade no estoque e guarda o preço pago no histórico do item (data, quantidade, preço e fornecedor).',
     'Preço médio de mercado é estimativa e aparece com fundo laranja; a compra real substitui a estimativa automaticamente. Preço real nunca tem fundo laranja.',
     'Para tirar um item da lista sem apagar o histórico, desmarque "ativo" no cadastro dele.',
+  ]],
+  ['Perdas e desperdícios', '', [
+    'Na aba Perdas, toda a equipe lança o que foi perdido: o que foi, quantidade, unidade e motivo (quebra, erro de pedido, vencido, erro de preparo, queda ou outro).',
+    'Se o item estiver cadastrado no estoque com custo, o valor é calculado sozinho. Se não estiver, informe o valor estimado se souber — pode deixar sem valor, e o administrador completa depois.',
+    'Cada pessoa vê e pode excluir só os próprios lançamentos. O administrador vê todos, corrige valores e acompanha o total financeiro da semana e do mês, com ranking de itens, motivos e pessoas.',
   ]],
   ['Câmara fria: temperatura', '', [
     'Registre a temperatura da câmara fria duas vezes ao dia: almoço e noite.',
@@ -5432,6 +5446,140 @@ document.addEventListener('change', async (e) => {
   if (nota && (f.de !== f.deAplicado || f.ate !== f.ateAplicado)) {
     nota.innerHTML = 'Datas alteradas: toque em <b>Filtrar</b> para listar os pagamentos e recebimentos desse período.';
   }
+});
+
+// ================= perdas e desperdícios =================
+// Toda a equipe lança; cada um vê/exclui os próprios. Administrador vê todos,
+// corrige valores e o relatório financeiro da semana e do mês.
+function lossRow(l, isAdmin) {
+  const value = l.totalValue == null
+    ? '<span class="tag red">sem valor</span>'
+    : `<span class="tag green">${money(l.totalValue)}</span>`;
+  return `
+  <article class="item">
+    <div class="name">${esc(l.description)} ${value}</div>
+    <div class="min">${fmtQty(l.quantity)} ${esc(l.unit)} · ${esc(l.reasonLabel)} · ${fmtDateTime(l.createdAt)}${isAdmin && l.userName ? ` · 👤 ${esc(l.userName)}` : ''}</div>
+    ${l.note ? `<div class="min">📝 ${esc(l.note)}</div>` : ''}
+    <div class="btns">
+      ${isAdmin ? `<button class="btn small" data-act="editLossValue" data-id="${l.id}">✎ Corrigir valor</button>` : ''}
+      <button class="btn small danger" data-act="deleteLoss" data-id="${l.id}">🗑 Excluir</button>
+    </div>
+  </article>`;
+}
+
+function lossRanking(title, rows) {
+  if (!rows || !rows.length) return '';
+  return `
+  <h3>${esc(title)}</h3>
+  ${rows.map((r) => `
+    <div class="row-between"><span>${esc(r.label)} <span class="min">(${r.count}x${r.withoutValue ? `, ${r.withoutValue} sem valor` : ''})</span></span><b>${money(r.total)}</b></div>`).join('')}`;
+}
+
+function viewPerdas() {
+  const d = S.losses;
+  if (!d) return '<p class="muted pad">Carregando perdas…</p>';
+  const isAdmin = d.isAdmin;
+  const s = d.summary;
+  const report = isAdmin && s ? `
+  <section class="card pad">
+    <h3>💸 Total financeiro das perdas</h3>
+    <div class="row-between"><span>Esta semana (${fmtDate(s.week.from)} a ${fmtDate(s.week.to)})</span><b>${money(s.week.total)}</b></div>
+    <div class="min">${s.week.count} lançamento(s)${s.week.withoutValue ? ` · ${s.week.withoutValue} sem valor (não entra no total)` : ''}</div>
+    <div class="row-between"><span>Este mês (desde ${fmtDate(s.month.from)})</span><b>${money(s.month.total)}</b></div>
+    <div class="min">${s.month.count} lançamento(s)${s.month.withoutValue ? ` · ${s.month.withoutValue} sem valor (não entra no total)` : ''}</div>
+    ${lossRanking('Itens que mais geram perda (mês)', s.byItem)}
+    ${lossRanking('Motivos (mês)', s.byReason)}
+    ${lossRanking('Por pessoa (mês)', s.byPerson)}
+  </section>` : '';
+  return `
+  <div class="row-between pad-top">
+    <h2>Perdas <span class="count">${d.losses.length}</span></h2>
+    <button class="btn primary small" data-act="newLoss">+ Lançar perda</button>
+  </div>
+  <p class="muted">${isAdmin
+    ? 'Lançamentos de toda a equipe. Toque em “Corrigir valor” para completar ou ajustar o valor de um lançamento.'
+    : 'Registre o que foi perdido ou desperdiçado. Aqui aparecem só os seus lançamentos.'}</p>
+  ${report}
+  ${d.losses.length
+    ? d.losses.map((l) => lossRow(l, isAdmin)).join('')
+    : '<div class="card pad center">Nenhuma perda lançada ainda. Toque em “+ Lançar perda”.</div>'}`;
+}
+
+function lossForm() {
+  const d = S.losses || { items: [], units: ['un', 'kg', 'g', 'L', 'ml', 'pacote', 'caixa'], reasons: [] };
+  return `
+    <label>Item do estoque (opcional)
+      <select name="itemId">
+        <option value="">— não é item cadastrado —</option>
+        ${d.items.map((i) => `<option value="${esc(i.id)}">${esc(i.name)} (${esc(i.unit)})</option>`).join('')}
+      </select>
+    </label>
+    <label>O que foi perdido
+      <input name="description" maxlength="200" placeholder="ex.: copo quebrado, osso de costela, batata frita de pedido errado">
+    </label>
+    <div class="ing-row">
+      <label>Quantidade
+        <input name="quantity" type="number" min="0" step="any" inputmode="decimal" required placeholder="ex.: 1, 0,3">
+      </label>
+      <label>Unidade
+        <select name="unit">${d.units.map((u) => `<option value="${esc(u)}">${esc(u)}</option>`).join('')}</select>
+      </label>
+    </div>
+    <label>Motivo
+      <select name="reason" required>
+        <option value="">Escolha o motivo…</option>
+        ${d.reasons.map((r) => `<option value="${esc(r.key)}">${esc(r.label)}</option>`).join('')}
+      </select>
+    </label>
+    <label>Valor estimado total (R$, opcional)
+      <input name="totalValue" type="number" min="0" step="0.01" inputmode="decimal" placeholder="deixe vazio para calcular pelo custo do item">
+    </label>
+    <label>Observação (opcional)
+      <input name="note" maxlength="500" placeholder="ex.: pedido da mesa 4 refeito">
+    </label>
+    <p class="muted">Se escolher um item com custo cadastrado e deixar o valor vazio, o sistema calcula pelo custo. Unidade diferente da do custo (ex.: item por caixa, perda em unidade) não converte: informe o valor estimado.</p>`;
+}
+
+Object.assign(VIEWS, { perdas: viewPerdas });
+Object.assign(ACT, {
+  newLoss: () => {
+    openModal('Lançar perda', lossForm(), async (fd) => {
+      const r = await api('POST', '/api/losses', {
+        itemId: fd.get('itemId') || null,
+        description: fd.get('description') || '',
+        quantity: fd.get('quantity'),
+        unit: fd.get('unit'),
+        reason: fd.get('reason'),
+        totalValue: fd.get('totalValue') === '' ? null : fd.get('totalValue'),
+        note: fd.get('note') || '',
+      });
+      S.losses = await api('GET', '/api/losses');
+      if (r.loss && r.loss.totalValue == null) {
+        setTimeout(() => toast('Lançado sem valor: o administrador pode completar depois', 'error'), 0);
+      }
+    }, 'Lançar');
+  },
+  deleteLoss: async (el) => {
+    if (!confirm('Excluir este lançamento de perda?')) return;
+    await api('DELETE', `/api/losses/${el.dataset.id}`);
+    S.losses = await api('GET', '/api/losses');
+    toast('Lançamento excluído');
+    render();
+  },
+  editLossValue: (el) => {
+    const l = (S.losses?.losses || []).find((x) => x.id === el.dataset.id);
+    if (!l) return;
+    openModal('Corrigir valor da perda', `
+      <p>${esc(l.description)} — ${fmtQty(l.quantity)} ${esc(l.unit)} · ${esc(l.reasonLabel)}</p>
+      <label>Valor total (R$)
+        <input name="totalValue" type="number" min="0" step="0.01" inputmode="decimal" value="${l.totalValue == null ? '' : Number(l.totalValue).toFixed(2)}" placeholder="vazio = sem valor">
+      </label>`, async (fd) => {
+      await api('PATCH', `/api/losses/${l.id}`, {
+        totalValue: fd.get('totalValue') === '' ? null : fd.get('totalValue'),
+      });
+      S.losses = await api('GET', '/api/losses');
+    });
+  },
 });
 
 // ---------- início ----------

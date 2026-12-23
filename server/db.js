@@ -621,6 +621,26 @@ CREATE TABLE IF NOT EXISTS packaging_counts (
 CREATE INDEX IF NOT EXISTS packaging_counts_company_day
   ON packaging_counts (company_id, count_date DESC);
 
+-- Perdas e desperdícios lançados pela equipe (quebra, erro de pedido, vencido...).
+-- total_value é o valor financeiro gravado no lançamento (snapshot do custo do
+-- item ou estimativa manual); NULL = lançamento ainda sem valor.
+CREATE TABLE IF NOT EXISTS losses (
+  id           TEXT PRIMARY KEY,
+  company_id   TEXT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+  user_id      TEXT REFERENCES users(id) ON DELETE SET NULL,
+  item_id      TEXT REFERENCES items(id) ON DELETE SET NULL,
+  description  TEXT NOT NULL,
+  quantity     NUMERIC(12,3) NOT NULL CHECK (quantity > 0),
+  unit         TEXT NOT NULL CHECK (unit IN ('un','kg','g','L','ml','pacote','caixa')),
+  reason       TEXT NOT NULL CHECK (reason IN ('quebra','erro_pedido','vencido','erro_preparo','queda','outro')),
+  unit_value   NUMERIC(12,4),
+  total_value  NUMERIC(12,2),
+  value_source TEXT NOT NULL DEFAULT 'sem_valor' CHECK (value_source IN ('custo_item','manual','sem_valor')),
+  note         TEXT NOT NULL DEFAULT '',
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS losses_company_created ON losses (company_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS losses_company_user ON losses (company_id, user_id, created_at DESC);
 
 `;
 

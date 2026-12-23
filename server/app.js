@@ -30,6 +30,7 @@ const { registerCamaraRoutes } = require('./camara');
 const { registerFinanceiroRoutes } = require('./financeiro');
 const { registerVendasRoutes } = require('./vendas');
 const { registerEmbalagemRoutes } = require('./embalagem');
+const { registerLossRoutes } = require('./perdas');
 const { createMailer } = require('./mailer');
 const { registerSenhaRoutes, cleanEmail } = require('./senha');
 const { UNITS } = require('./custos');
@@ -1080,6 +1081,9 @@ function createApp({ pool, mailer = createMailer() }) {
   registerFinanceiroRoutes(app, { pool, auth, requireRole, requireCompany, audit, todayISO });
   registerVendasRoutes(app, { pool, auth, requireRole, requireCompany, audit, todayISO });
   registerEmbalagemRoutes(app, { pool, auth, requireRole, requireCompany, audit, todayISO });
+
+  // ---------- perdas e desperdícios (toda a equipe lança; relatório só admin) ----------
+  registerLossRoutes(app, { pool, auth, requireCompany, audit, todayISO });
 
   // ---------- recuperação de senha por e-mail ("Esqueci minha senha") ----------
   registerSenhaRoutes(app, { pool, auth, audit, mailer });
