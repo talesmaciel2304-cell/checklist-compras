@@ -400,7 +400,7 @@ function viewLogin() {
   return `
   <div class="login">
     <div class="card login-card">
-      <img class="logo-img" src="icon.svg" alt="Checklist de Compras">
+      <img class="logo-img" src="logo-gaucheria.svg" alt="GAUCHERIA — O sabor vai te surpreender">
       <h1>Checklist de Compras</h1>
       <form id="loginForm" class="form">
         ${companyField()}
@@ -438,7 +438,7 @@ function viewForgot() {
   return `
   <div class="login">
     <div class="card login-card">
-      <img class="logo-img" src="icon.svg" alt="Checklist de Compras">
+      <img class="logo-img" src="logo-gaucheria.svg" alt="GAUCHERIA — O sabor vai te surpreender">
       <h1>Recuperar senha</h1>
       ${body}
       <p class="center"><button type="button" class="link-btn" data-act="backToLogin">Voltar para entrar</button></p>
@@ -452,7 +452,7 @@ function viewReset() {
   return `
   <div class="login">
     <div class="card login-card">
-      <img class="logo-img" src="icon.svg" alt="Checklist de Compras">
+      <img class="logo-img" src="logo-gaucheria.svg" alt="GAUCHERIA — O sabor vai te surpreender">
       <h1>Criar senha nova</h1>
       <form id="resetForm" class="form">
         <label>Nova senha (mín. 6)
@@ -474,7 +474,7 @@ function viewMustChangePassword() {
   return `
   <div class="login">
     <div class="card login-card">
-      <img class="logo-img" src="icon.svg" alt="Checklist de Compras">
+      <img class="logo-img" src="logo-gaucheria.svg" alt="GAUCHERIA — O sabor vai te surpreender">
       <h1>Crie sua senha</h1>
       <p class="muted">Olá, <b>${esc(u.name)}</b>. Você entrou em <b>${esc(u.companyName || 'sua empresa')}</b> com uma senha provisória. Para continuar, crie agora a sua senha. Ela vale só para esta empresa.</p>
       <form id="passForm" class="form">

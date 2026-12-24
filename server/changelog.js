@@ -5,6 +5,16 @@
 // a data (AAAA-MM-DD), a hora (HH:MM) e o que foi feito. Esse histórico aparece na aba "Sobre".
 const CHANGELOG = [
   {
+    version: '1.2.0',
+    date: '2026-12-23',
+    time: '23:31',
+    changes: [
+      'Identidade visual GAUCHERIA: a logo oficial (com o slogan "O sabor vai te surpreender") aparece na tela de login, no topo do app e como ícone na tela inicial do celular.',
+      'Cores do app combinando com a logo: vermelho da faixa nos botões e no topo (gradiente vermelho para laranja/dourado), verde das bandeiras no "Tem/Feito", dourado nos destaques e barra de abas escura com a aba ativa em dourado.',
+      'O app instalado passa a se chamar GAUCHERIA Checklist.',
+    ],
+  },
+  {
     version: '1.1.0',
     date: '2026-12-23',
     time: '13:43',

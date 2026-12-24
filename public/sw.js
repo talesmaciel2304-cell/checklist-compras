@@ -2,8 +2,8 @@
 
 // Cache simples da "casca" do app para abrir rápido e funcionar como app instalado.
 // Chamadas /api/ sempre vão direto para a rede (dados nunca ficam em cache).
-const CACHE = 'checklist-v71';
-const ASSETS = ['/', '/index.html', '/style.css', '/app.js', '/manifest.webmanifest', '/icon.svg'];
+const CACHE = 'gaucheria-v72';
+const ASSETS = ['/', '/index.html', '/style.css', '/app.js', '/manifest.webmanifest', '/logo-gaucheria.svg', '/icon.svg', ];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((c) => c.addAll(ASSETS)));
