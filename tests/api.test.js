@@ -2647,3 +2647,85 @@ test('perdas: administrador vê todos, relatório semanal/mensal soma, corrige v
   assert.ok(!(await call('GET', '/api/losses', joao)).data.losses.some((l) => l.id === perdaCopoId));
   assert.equal((await call('DELETE', `/api/losses/${perdaAnaId}`, lojaAdmin)).status, 200);
 });
+
+test('janela de conferência: estado puro com virada de meia-noite (Campo Grande, UTC-4)', async () => {
+  const { windowState, checkedLate, cleanWindow } = require('../server/janela');
+  // Abertura 16:30–18:00 do dia 2026-12-24 (horário de Campo Grande)
+  assert.equal(windowState('2026-12-24', '16:30', '18:00', new Date('2026-12-24T16:00:00-04:00')), 'antes');
+  assert.equal(windowState('2026-12-24', '16:30', '18:00', new Date('2026-12-24T17:00:00-04:00')), 'dentro');
+  assert.equal(windowState('2026-12-24', '16:30', '18:00', new Date('2026-12-24T18:01:00-04:00')), 'atrasada');
+  // Fechamento 23:00–00:30 cruza a meia-noite: 00:15 do dia seguinte ainda está dentro
+  assert.equal(windowState('2026-12-24', '23:00', '00:30', new Date('2026-12-24T22:00:00-04:00')), 'antes');
+  assert.equal(windowState('2026-12-24', '23:00', '00:30', new Date('2026-12-24T23:30:00-04:00')), 'dentro');
+  assert.equal(windowState('2026-12-24', '23:00', '00:30', new Date('2026-12-25T00:15:00-04:00')), 'dentro');
+  assert.equal(windowState('2026-12-24', '23:00', '00:30', new Date('2026-12-25T01:00:00-04:00')), 'atrasada');
+  assert.equal(windowState('2026-12-24', null, null, new Date()), null);
+  // Marcação depois do fim = feita com atraso; dentro da janela, não
+  assert.equal(checkedLate('2026-12-24', '23:00', '00:30', '2026-12-25T00:10:00-04:00'), false);
+  assert.equal(checkedLate('2026-12-24', '23:00', '00:30', '2026-12-25T02:00:00-04:00'), true);
+  // Validação do par
+  assert.deepEqual(cleanWindow({}), { start: null, end: null });
+  assert.deepEqual(cleanWindow({ windowStart: '16:30', windowEnd: '18:00' }), { start: '16:30', end: '18:00' });
+  assert.throws(() => cleanWindow({ windowStart: '25:00', windowEnd: '18:00' }), /inválido/);
+  assert.throws(() => cleanWindow({ windowStart: '16:30' }), /início e o fim/);
+});
+
+test('janela de conferência: salva, edita, limpa e preenchimento Abertura/Fechamento', async () => {
+  // Item novo com janela
+  const created = await call('POST', '/api/admin/items', lojaAdmin, {
+    sector: 'recepcao', kind: 'tarefa', name: 'Tarefa janela teste', group: 'Teste',
+    windowStart: '16:30', windowEnd: '18:00',
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.data));
+  let items = (await call('GET', '/api/admin/items', lojaAdmin)).data.items;
+  let it = items.find((i) => i.id === created.data.id);
+  assert.equal(it.windowStart, '16:30');
+  assert.equal(it.windowEnd, '18:00');
+
+  // Horário inválido é recusado
+  const bad = await call('POST', '/api/admin/items', lojaAdmin, {
+    sector: 'recepcao', kind: 'tarefa', name: 'Tarefa janela ruim', windowStart: '9h', windowEnd: '18:00',
+  });
+  assert.equal(bad.status, 400);
+
+  // Editar para janela que cruza a meia-noite e ver no checklist
+  const edited = await call('PUT', `/api/admin/items/${it.id}`, lojaAdmin, {
+    sector: 'recepcao', kind: 'tarefa', name: 'Tarefa janela teste', group: 'Teste',
+    windowStart: '23:00', windowEnd: '00:30',
+  });
+  assert.equal(edited.status, 200, JSON.stringify(edited.data));
+  const check = (await call('GET', `/api/checklist?date=${todayISO()}`, lojaAdmin)).data;
+  const inCheck = check.items.find((i) => i.id === it.id);
+  assert.equal(inCheck.windowStart, '23:00');
+  assert.equal(inCheck.windowEnd, '00:30');
+  assert.ok(['antes', 'dentro', 'atrasada'].includes(inCheck.windowState));
+
+  // Limpar a janela: fica sem janela e a migração não reaplica
+  await call('PUT', `/api/admin/items/${it.id}`, lojaAdmin, {
+    sector: 'recepcao', kind: 'tarefa', name: 'Abertura: tarefa janela teste', group: 'Teste',
+    windowStart: '', windowEnd: '',
+  });
+  await migrate(pool);
+  items = (await call('GET', '/api/admin/items', lojaAdmin)).data.items;
+  it = items.find((i) => i.id === created.data.id);
+  assert.equal(it.windowStart, '', 'janela limpa pelo admin não é reaplicada');
+
+  // Preenchimento automático: itens antigos "Abertura:"/"Fechamento:" sem janela
+  await pool.query(
+    `INSERT INTO items (id, company_id, sector, group_name, kind, name)
+     VALUES ('janela-abertura-teste', $1, 'recepcao', 'Abertura', 'tarefa', 'Abertura: item antigo teste'),
+            ('janela-fechamento-teste', $1, 'recepcao', 'Fechamento', 'tarefa', 'Fechamento: item antigo teste')`,
+    [lojaId]
+  );
+  await migrate(pool);
+  items = (await call('GET', '/api/admin/items', lojaAdmin)).data.items;
+  const ab = items.find((i) => i.id === 'janela-abertura-teste');
+  const fe = items.find((i) => i.id === 'janela-fechamento-teste');
+  assert.equal(`${ab.windowStart}-${ab.windowEnd}`, '16:30-18:00');
+  assert.equal(`${fe.windowStart}-${fe.windowEnd}`, '23:00-00:30');
+  // Segunda migração não sobrescreve ajuste manual posterior
+  await pool.query("UPDATE items SET window_start='15:00', window_end='17:00' WHERE id='janela-abertura-teste'");
+  await migrate(pool);
+  items = (await call('GET', '/api/admin/items', lojaAdmin)).data.items;
+  assert.equal(items.find((i) => i.id === 'janela-abertura-teste').windowStart, '15:00');
+});

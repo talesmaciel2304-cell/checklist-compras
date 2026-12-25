@@ -31,6 +31,7 @@ const { registerFinanceiroRoutes } = require('./financeiro');
 const { registerVendasRoutes } = require('./vendas');
 const { registerEmbalagemRoutes } = require('./embalagem');
 const { registerLossRoutes } = require('./perdas');
+const { cleanWindow, windowState, checkedLate } = require('./janela');
 const { createMailer } = require('./mailer');
 const { registerSenhaRoutes, cleanEmail } = require('./senha');
 const { UNITS } = require('./custos');
@@ -341,7 +342,7 @@ function createApp({ pool, mailer = createMailer() }) {
       OR (i.frequency = 'mensal' AND (i.month_day = $${pDom}::int OR (i.month_day > $${pLast}::int AND $${pDom}::int = $${pLast}::int))))`;
 
     const { rows } = await pool.query(
-      `SELECT i.id, i.sector, i.group_name, i.kind, i.name, i.minimum,
+      `SELECT i.id, i.sector, i.group_name, i.kind, i.name, i.minimum, i.window_start, i.window_end,
               (i.assigned_user_id IS NOT NULL) AS personal,
               c.id AS check_id, c.status, c.qty, c.note, c.checked_at, c.bought, c.confirmed_at, u.name AS checked_by_name
          FROM items i
@@ -372,6 +373,11 @@ function createApp({ pool, mailer = createMailer() }) {
         checkedAt: r.checked_at,
         bought: r.bought,
         confirmed: !!r.confirmed_at,
+        // Janela de conferência (horário de Campo Grande); estado calculado no servidor
+        windowStart: r.window_start,
+        windowEnd: r.window_end,
+        windowState: windowState(date, r.window_start, r.window_end),
+        windowLate: r.checked_at ? checkedLate(date, r.window_start, r.window_end, r.checked_at) : false,
       })),
     });
   });
@@ -649,6 +655,8 @@ function createApp({ pool, mailer = createMailer() }) {
     category: r.category || 'mercado',
     frequency: r.frequency || 'diaria',
     monthDay: r.month_day || null,
+    windowStart: r.window_start || '',
+    windowEnd: r.window_end || '',
     stockQty: Number(r.stock_qty || 0),
     stockMin: Number(r.stock_min || 0),
     belowMin: Number(r.stock_min || 0) > 0 && Number(r.stock_qty || 0) < Number(r.stock_min || 0),
@@ -699,10 +707,11 @@ function createApp({ pool, mailer = createMailer() }) {
     const stockQty = body.stockQty === '' || body.stockQty == null ? null : Number(body.stockQty);
     const stockMin = body.stockMin === '' || body.stockMin == null ? null : Number(body.stockMin);
     if ((stockQty != null && !(stockQty >= 0)) || (stockMin != null && !(stockMin >= 0))) throw httpError(400, 'Estoque inválido');
+    const win = cleanWindow(body); // janela de conferência (opcional, horário de Campo Grande)
     return {
       sector, kind, name, group, minimum, days: days.length ? daysToMask(days) : ALL_DAYS,
       assignedUserId, unit, category, frequency, monthDay, cost: Math.round(cost * 10000) / 10000,
-      stockQty, stockMin,
+      stockQty, stockMin, windowStart: win.start, windowEnd: win.end,
     };
   }
 
@@ -739,14 +748,14 @@ function createApp({ pool, mailer = createMailer() }) {
   app.post('/api/admin/items', auth, requirePerm('itens'), async (req, res) => {
     const v = await validateItem(req.user.companyId, req.body);
     const { rows } = await pool.query(
-      `INSERT INTO items (id, company_id, sector, group_name, kind, name, minimum, days, assigned_user_id, sort_order, unit, cost, category, frequency, month_day, stock_qty, stock_min, cost_updated_at, cost_source)
+      `INSERT INTO items (id, company_id, sector, group_name, kind, name, minimum, days, assigned_user_id, sort_order, unit, cost, category, frequency, month_day, stock_qty, stock_min, cost_updated_at, cost_source, window_start, window_end, window_configured)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,
          COALESCE((SELECT MAX(sort_order) + 1 FROM items WHERE company_id = $2), 0), $10, COALESCE($11::numeric, 0), $12, $13, $14, COALESCE($15::numeric,0), COALESCE($16::numeric,0),
          CASE WHEN COALESCE($11::numeric,0) > 0 THEN now() END,
-         CASE WHEN COALESCE($11::numeric,0) > 0 THEN 'ajuste manual' ELSE '' END)
+         CASE WHEN COALESCE($11::numeric,0) > 0 THEN 'ajuste manual' ELSE '' END, $17, $18, TRUE)
        RETURNING id`,
       // Sem a permissão de preços, o custo não é gravado (fica 0 em item novo)
-      [newId(), req.user.companyId, v.sector, v.group, v.kind, v.name, v.minimum, v.days, v.assignedUserId, v.unit, hasPerm(req.user, 'precos') ? v.cost : null, v.category, v.frequency, v.monthDay, v.stockQty, v.stockMin]
+      [newId(), req.user.companyId, v.sector, v.group, v.kind, v.name, v.minimum, v.days, v.assignedUserId, v.unit, hasPerm(req.user, 'precos') ? v.cost : null, v.category, v.frequency, v.monthDay, v.stockQty, v.stockMin, v.windowStart, v.windowEnd]
     );
     await audit(req.user, 'item_criado', v.name);
     res.status(201).json({ id: rows[0].id });
@@ -762,10 +771,11 @@ function createApp({ pool, mailer = createMailer() }) {
                         cost_source=CASE WHEN $12::numeric IS NOT NULL AND $12::numeric <> cost THEN 'ajuste manual' ELSE cost_source END,
                         category=$13,
                         frequency=$14, month_day=$15,
-                        stock_qty=COALESCE($16::numeric, stock_qty), stock_min=COALESCE($17::numeric, stock_min)
+                        stock_qty=COALESCE($16::numeric, stock_qty), stock_min=COALESCE($17::numeric, stock_min),
+                        window_start=$18, window_end=$19, window_configured=TRUE
         WHERE id=$9 AND company_id=$10`,
       // Sem a permissão de preços, o custo atual é mantido
-      [v.sector, v.group, v.kind, v.name, v.minimum, v.days, v.assignedUserId, active, req.params.id, req.user.companyId, v.unit, hasPerm(req.user, 'precos') ? v.cost : null, v.category, v.frequency, v.monthDay, v.stockQty, v.stockMin]
+      [v.sector, v.group, v.kind, v.name, v.minimum, v.days, v.assignedUserId, active, req.params.id, req.user.companyId, v.unit, hasPerm(req.user, 'precos') ? v.cost : null, v.category, v.frequency, v.monthDay, v.stockQty, v.stockMin, v.windowStart, v.windowEnd]
     );
     if (!rowCount) throw httpError(404, 'Item não encontrado');
     await audit(req.user, active ? 'item_editado' : 'item_desativado', v.name);

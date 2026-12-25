@@ -642,6 +642,19 @@ CREATE TABLE IF NOT EXISTS losses (
 CREATE INDEX IF NOT EXISTS losses_company_created ON losses (company_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS losses_company_user ON losses (company_id, user_id, created_at DESC);
 
+-- Janela de horário para conferência (horário local da loja, America/Campo_Grande).
+-- NULL/NULL = sem janela. window_configured marca que o administrador já definiu
+-- (ou limpou) a janela pelo formulário: o preenchimento automático abaixo só
+-- roda uma vez por item e nunca sobrescreve ajuste manual.
+ALTER TABLE items ADD COLUMN IF NOT EXISTS window_start TEXT;
+ALTER TABLE items ADD COLUMN IF NOT EXISTS window_end TEXT;
+ALTER TABLE items ADD COLUMN IF NOT EXISTS window_configured BOOLEAN NOT NULL DEFAULT FALSE;
+-- Preenchimento inicial (uma vez): abertura 16:30–18:00, fechamento 23:00–00:30
+UPDATE items SET window_start = '16:30', window_end = '18:00', window_configured = TRUE
+ WHERE NOT window_configured AND window_start IS NULL AND window_end IS NULL AND name LIKE 'Abertura:%';
+UPDATE items SET window_start = '23:00', window_end = '00:30', window_configured = TRUE
+ WHERE NOT window_configured AND window_start IS NULL AND window_end IS NULL AND name LIKE 'Fechamento:%';
+
 `;
 
 function createPool(connectionString, { max = 10 } = {}) {

@@ -561,6 +561,37 @@ document.addEventListener('input', (e) => {
   if (box && S.data) box.innerHTML = checkListBody(checkItems(S.data), !!normText(S.itemQuery));
 });
 
+// Janela de conferência do item (horário local da loja, America/Campo_Grande).
+// Estado calculado no aparelho sempre nesse fuso; fim <= início cruza a meia-noite
+// (fechamento 23:00–00:30 do dia D vale até 00:30 de D+1). Não bloqueia marcar.
+function cgNowParts() {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Campo_Grande', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }).formatToParts(new Date());
+  const get = (t) => parts.find((x) => x.type === t).value;
+  return { date: `${get('year')}-${get('month')}-${get('day')}`, minutes: Number(get('hour')) * 60 + Number(get('minute')) };
+}
+function windowBadge(i) {
+  if (!i.windowStart || !i.windowEnd) return '';
+  const toMin = (t) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3, 5));
+  const start = toMin(i.windowStart);
+  let end = toMin(i.windowEnd);
+  if (end <= start) end += 1440;
+  const label = `🕐 ${i.windowStart}–${i.windowEnd}`;
+  if (i.status) {
+    return i.windowLate
+      ? ` <span class="tag red">${label} · feita com atraso</span>`
+      : ` <span class="tag green">${label}</span>`;
+  }
+  const now = cgNowParts();
+  const dayDiff = Math.round((new Date(now.date + 'T12:00:00') - new Date(S.date + 'T12:00:00')) / 86400000);
+  const t = dayDiff * 1440 + now.minutes;
+  if (t < start) return ` <span class="tag">${label}</span>`;
+  if (t <= end) return ` <span class="tag orange">${label} · agora</span>`;
+  return ` <span class="tag red">${label} · atrasada</span>`;
+}
+
 function itemCard(i) {
   const isTask = i.kind === 'tarefa';
   // Pedido já enviado para compra e ainda não comprado: quem pode dar baixa marca Comprei ou Recusar aqui
@@ -574,7 +605,7 @@ function itemCard(i) {
       : '<div class="btns"><span class="tag orange">aguardando compra</span></div>';
     return `
     <article class="item compact list-row st-comprar">
-      <div class="name">${esc(i.name)} <span class="tag orange">Pedido enviado</span>${i.qty ? ` <span class="min-chip">${esc(i.qty)}</span>` : ''}</div>
+      <div class="name">${esc(i.name)}${windowBadge(i)} <span class="tag orange">Pedido enviado</span>${i.qty ? ` <span class="min-chip">${esc(i.qty)}</span>` : ''}</div>
       ${acoes}
       ${i.checkedBy ? `<div class="who">pedido por ${esc(i.checkedBy)} · ${fmtDateTime(i.checkedAt)}</div>` : ''}
     </article>`;
@@ -591,6 +622,7 @@ function itemCard(i) {
          </div>`
       : '';
   const badges = [
+    windowBadge(i),
     i.personal ? '<span class="tag">Pessoal</span>' : '',
     i.bought ? '<span class="tag green">Comprado ✔</span>' : '',
     !i.bought && !isTask && i.status === 'comprar'
@@ -739,7 +771,7 @@ function viewItems() {
       ${rows.map((i) => `
         <div class="row compact ${i.active ? '' : 'off'} ${i.belowMin ? 'stock-low' : ''}" data-act="editItem" data-id="${i.id}">
           <div>
-            <div class="name">${esc(i.name)} ${i.kind === 'tarefa' ? '<span class="tag">tarefa</span>' : ''} ${i.assignedUserName ? `<span class="tag">👤 ${esc(i.assignedUserName)}</span>` : ''} ${i.active ? '' : '<span class="tag red">inativo</span>'} ${i.belowMin ? '<span class="tag red">estoque baixo · comprar</span>' : ''}</div>
+            <div class="name">${esc(i.name)} ${i.kind === 'tarefa' ? '<span class="tag">tarefa</span>' : ''} ${i.assignedUserName ? `<span class="tag">👤 ${esc(i.assignedUserName)}</span>` : ''} ${i.windowStart ? `<span class="tag">🕐 ${esc(i.windowStart)}–${esc(i.windowEnd)}</span>` : ''} ${i.active ? '' : '<span class="tag red">inativo</span>'} ${i.belowMin ? '<span class="tag red">estoque baixo · comprar</span>' : ''}</div>
             <div class="min">${i.kind === 'tarefa' ? '' : `<span class="stock-tag ${i.belowMin ? 'low' : ''}">estoque ${fmtQty(i.stockQty)} ${esc(i.unit || 'unidade')}${i.stockMin ? ` · mín. ${fmtQty(i.stockMin)}` : ''}</span>`}
               ${i.minimum ? `<span class="min-chip">Mín.: ${esc(i.minimum)}</span>` : ''}
               ${hasPerm('precos') ? (i.custoEstimado
@@ -1041,11 +1073,11 @@ const VIEWS = {
 // Ficam recolhidas no topo ("Como usar esta tela") para não atrapalhar o uso.
 const HOWTO = {
   hoje: 'Esta é a sua tela inicial. Aqui aparece o que é seu para hoje, com as tarefas do dia primeiro. Toque no círculo ao lado da tarefa quando ela estiver feita. Pendências de dias anteriores ficam no bloco “Atrasadas”. Os recados do dia aparecem destacados no topo.',
-  checklist: 'Escolha o setor no topo. Para cada item, toque em ✓ Tem se ele estiver no lugar, ou em 🛒 Comprar se precisa repor (escreva a quantidade). Para achar um produto rápido, use a busca. Quando terminar, toque em “Revisar e confirmar solicitação” para enviar o pedido de compras.',
+  checklist: 'Escolha o setor no topo. Para cada item, toque em ✓ Tem se ele estiver no lugar, ou em 🛒 Comprar se precisa repor (escreva a quantidade). Para achar um produto rápido, use a busca. Quando terminar, toque em “Revisar e confirmar solicitação” para enviar o pedido de compras. Tarefas com selo de relógio (🕐) têm janela de horário no horário de Campo Grande: abertura das 16:30 às 18:00 e fechamento das 23:00 às 00:30. Dentro do horário o selo fica laranja; passou do fim sem marcar, fica vermelho como atrasada (dá para marcar mesmo assim, fica registrado o atraso).',
   questionarios: 'Crie um questionário (ex.: cadastro de funcionário ou freelancer), copie o link e envie. A pessoa responde pelo celular, sem login. As respostas aparecem em “Ver respostas”, só para a administração.',
   purchases: 'Lista do que precisa ser comprado, separada em “Comprar no mercado” e “Pedir para entregar”. Toque no item para ver quem pediu e quando. Quem compra toca em OK depois de comprar: o item sai da lista e aparece em “Já comprado”, onde dá para desfazer. O botão “Enviar WhatsApp” manda a lista já organizada por categoria.',
   painel: 'Acompanhe as tarefas da equipe e os alertas. “Nova tarefa” cria uma tarefa para uma pessoa ou um setor. “Recados do dia” são avisos que aparecem para a equipe nos dias que você escolher.',
-  items: 'Cadastre os produtos que aparecem no checklist, separados por setor. “Novo item” inclui um produto. Para tirar um item da lista sem apagar o histórico, desmarque “ativo”.',
+  items: 'Cadastre os produtos que aparecem no checklist, separados por setor. “Novo item” inclui um produto. Para tirar um item da lista sem apagar o histórico, desmarque “ativo”. No formulário do item dá para definir a janela de conferência (início e fim, horário de Campo Grande; ex.: abertura 16:30–18:00, fechamento 23:00–00:30). Deixe vazio para não ter janela.',
   reports: 'Escolha o período (de / até) e toque em “Gerar relatório”. Em Tarefas, use o filtro Feitas ou Pendentes. Dá para compartilhar ou imprimir o relatório.',
   camara: 'Registre a temperatura da câmara fria duas vezes ao dia (almoço e noite). Se estiver fora da faixa, aparece em vermelho. Lotes, contagem e manutenção também ficam aqui.',
   presenca: 'Marque quem veio: ✓ Presente, ✕ Ausente ou ⚠ Faltou (quando a pessoa tinha combinado de vir e não veio). Na falta, pode escrever o motivo.',
@@ -1323,6 +1355,15 @@ function itemForm(item) {
     <label>Dia do mês (para frequência mensal)
       <input name="monthDay" type="number" min="1" max="31" inputmode="numeric" value="${v.monthDay || ''}" placeholder="ex.: 5">
     </label>
+    <div class="ing-row">
+      <label>Janela de conferência: início (opcional)
+        <input name="windowStart" type="time" value="${esc(v.windowStart || '')}">
+      </label>
+      <label>Janela de conferência: fim (opcional)
+        <input name="windowEnd" type="time" value="${esc(v.windowEnd || '')}">
+      </label>
+    </div>
+    <p class="muted">Horário local da loja (Campo Grande). Ex.: abertura 16:30–18:00, fechamento 23:00–00:30 (pode passar da meia-noite). Vazio = sem janela. Fora do horário a tarefa só aparece como atrasada; marcar continua liberado.</p>
     <label>Quantidade mínima desejada
       <input name="minimum" maxlength="100" value="${esc(v.minimum)}" placeholder="ex.: 2 pacotes, 10 unidades">
     </label>
@@ -1816,6 +1857,8 @@ function itemBody(fd) {
     stockQty: fd.get('stockQty') === '' ? null : fd.get('stockQty'),
     stockMin: fd.get('stockMin') === '' ? null : fd.get('stockMin'),
     assignedUserId: fd.get('assignedUserId') || null,
+    windowStart: fd.get('windowStart') || '',
+    windowEnd: fd.get('windowEnd') || '',
   };
 }
 

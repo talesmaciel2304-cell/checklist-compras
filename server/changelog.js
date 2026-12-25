@@ -5,6 +5,16 @@
 // a data (AAAA-MM-DD), a hora (HH:MM) e o que foi feito. Esse histórico aparece na aba "Sobre".
 const CHANGELOG = [
   {
+    version: '1.3.0',
+    date: '2026-12-24',
+    time: '21:50',
+    changes: [
+      'Janela de horário para conferência (horário local da loja, Campo Grande): as tarefas de abertura devem ser concluídas das 16:30 às 18:00 e as de fechamento das 23:00 às 00:30, já preenchidas automaticamente nos itens "Abertura:" e "Fechamento:".',
+      'No checklist, cada tarefa com janela mostra o selo 🕐 com o horário: laranja dentro do horário, vermelho "atrasada" quando passa do fim sem marcar, e "feita com atraso" quando é marcada depois do fim. Marcar fora da janela continua liberado.',
+      'O administrador pode ajustar ou limpar a janela de cada item no formulário do item (aba Itens).',
+    ],
+  },
+  {
     version: '1.2.0',
     date: '2026-12-23',
     time: '23:31',
