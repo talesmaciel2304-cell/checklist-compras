@@ -5,6 +5,14 @@
 // a data (AAAA-MM-DD), a hora (HH:MM) e o que foi feito. Esse histórico aparece na aba "Sobre".
 const CHANGELOG = [
   {
+    version: '1.3.1',
+    date: '2026-12-28',
+    time: '00:06',
+    changes: [
+      'O nome exibido na página principal e no app instalado passa a ser apenas "Checklist".',
+    ],
+  },
+  {
     version: '1.3.0',
     date: '2026-12-24',
     time: '21:50',

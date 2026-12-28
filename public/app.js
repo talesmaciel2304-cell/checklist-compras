@@ -401,7 +401,7 @@ function viewLogin() {
   <div class="login">
     <div class="card login-card">
       <img class="logo-img" src="logo-gaucheria.svg" alt="GAUCHERIA — O sabor vai te surpreender">
-      <h1>Checklist de Compras</h1>
+      <h1>Checklist</h1>
       <form id="loginForm" class="form">
         ${companyField()}
         <label>Usuário
@@ -822,7 +822,7 @@ function accessMessage(u) {
     ? 'Esqueceu a senha? A recuperação por e-mail ainda não está ativada: peça ao administrador para redefinir a sua senha. Depois de entrar, cadastre seu e-mail em Minha conta.'
     : 'Esqueceu a senha? Na tela de entrada, toque em "Esqueci minha senha" e siga o link que chega no seu e-mail cadastrado. Se não tiver e-mail cadastrado ou o link não chegar, peça ao administrador para redefinir a sua senha. Depois de entrar, confira seu e-mail em Minha conta.';
   return [
-    `Olá${first ? `, ${first}` : ''}! Segue como entrar no sistema Checklist de Compras:`,
+    `Olá${first ? `, ${first}` : ''}! Segue como entrar no sistema Checklist:`,
     '',
     location.origin,
     '',
@@ -1750,7 +1750,7 @@ const ACT = {
     const text = S.accessMsg?.text || '';
     if (navigator.share) {
       try {
-        await navigator.share({ title: 'Como entrar no Checklist de Compras', text });
+        await navigator.share({ title: 'Como entrar no Checklist', text });
         return;
       } catch {
         /* cancelou o compartilhamento: cai para copiar */
@@ -2522,7 +2522,7 @@ function viewSobre() {
   <div class="pad-top">
     <h2>Sobre</h2>
     <div class="card pad">
-      <div><b>Checklist de Compras</b></div>
+      <div><b>Checklist</b></div>
       <div class="muted">Versão <b>${esc(a.version)}</b></div>
       <div class="muted">Histórico de alterações, da mais recente para a mais antiga</div>
     </div>
