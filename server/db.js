@@ -663,6 +663,26 @@ ALTER TABLE items ADD COLUMN IF NOT EXISTS shared_configured BOOLEAN NOT NULL DE
 UPDATE items SET shared_sectors = 'recepcao', shared_configured = TRUE
  WHERE NOT shared_configured AND sector = 'cozinha' AND group_name = 'Embalagens';
 
+-- Dias fechados cadastrados (feriados/folgas pontuais): checklist pausado,
+-- sem cobrança nem atraso. Quarta-feira (folga semanal) é regra no código
+-- (server/fechado.js), não precisa cadastrar aqui.
+CREATE TABLE IF NOT EXISTS closed_days (
+  company_id TEXT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+  date       DATE NOT NULL,
+  reason     TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (company_id, date)
+);
+-- Seed: GAUCHERIA fechada em 31/12/2026 (Véspera de Ano Novo) e
+-- 01/01/2027 (Ano Novo). Idempotente; se a empresa não existir nesta
+-- instalação, nada acontece.
+INSERT INTO closed_days (company_id, date, reason)
+SELECT id, d.date, d.reason
+  FROM companies
+  CROSS JOIN (VALUES (DATE '2026-12-31', 'Véspera de Ano Novo'),
+                     (DATE '2027-01-01', 'Ano Novo')) AS d(date, reason)
+ WHERE slug = 'gaucheria'
+ON CONFLICT (company_id, date) DO NOTHING;
+
 `;
 
 function createPool(connectionString, { max = 10 } = {}) {

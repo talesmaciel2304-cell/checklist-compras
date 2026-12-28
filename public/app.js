@@ -74,6 +74,8 @@ const ACTION_LABELS = {
   perda_valor_corrigido: 'Corrigiu valor de perda',
   dia_fechado: 'Fechou o dia (vendas)',
   dia_reaberto: 'Reabriu o dia (vendas)',
+  dia_fechado_cadastrado: 'Cadastrou dia fechado',
+  dia_fechado_removido: 'Removeu dia fechado',
 };
 
 // ---------- estado ----------
@@ -86,6 +88,7 @@ const S = {
   data: null, // checklist do dia
   purchases: null,
   items: null, // admin: itens
+  closedDays: null, // admin: dias fechados cadastrados
   itemFilter: 'all',
   users: null, // admin: usuários
   logs: null,
@@ -244,6 +247,8 @@ async function loadTab(tab = S.tab) {
       }
       S.items = await api('GET', '/api/admin/items');
       S.users = (await api('GET', '/api/admin/users')).users;
+      S.closedDays = S.user.role === 'admin'
+        ? (await api('GET', '/api/admin/closed-days')).closedDays : null;
       break;
     case 'users':
       S.users = (await api('GET', '/api/admin/users')).users;
@@ -510,13 +515,18 @@ function viewChecklist() {
     <button class="btn icon" data-act="day" data-delta="1" aria-label="Próximo dia">›</button>
     ${isToday ? '' : '<button class="btn small" data-act="today">Hoje</button>'}
   </div>
+  ${d.closed?.isClosed ? `
+  <div class="card pad center">
+    <div class="name">🏖️ Loja fechada neste dia — checklist pausado</div>
+    <p class="muted">${fmtDate(S.date)}${d.closed.reason ? ` · ${esc(d.closed.reason)}` : ''}. Sem cobrança de abertura/fechamento e sem atraso neste dia.</p>
+  </div>` : `
   ${keys.length > 1 ? `
   <div class="seg">
     ${keys.map((k) => `<button class="${k === S.sector ? 'on' : ''}" data-act="sector" data-key="${k}">${esc(sectorLabel(k))}</button>`).join('')}
   </div>` : ''}
   <div class="pad-top"><button class="btn primary block" data-act="reviewRequest">🧾 Revisar e confirmar solicitação</button></div>
   <div class="search-box"><input id="itemSearch" type="search" placeholder="🔎 Buscar produto (em todos os setores)" value="${esc(S.itemQuery || '')}" autocomplete="off" aria-label="Buscar produto"></div>
-  <div id="checkList">${checkListBody(checkItems(d), !!normText(S.itemQuery))}</div>
+  <div id="checkList">${checkListBody(checkItems(d), !!normText(S.itemQuery))}</div>`}
   `;
 }
 
@@ -785,7 +795,38 @@ function viewItems() {
         </div>`).join('')}
     </section>`;
   }).join('')}
+  ${S.user.role === 'admin' ? viewClosedDays() : ''}
   `;
+}
+
+// Dias fechados cadastrados (feriados/folgas). Quarta-feira já é folga
+// semanal automática e não entra nesta lista.
+function viewClosedDays() {
+  const list = S.closedDays || [];
+  return `
+  <section class="group">
+    <h3>🏖️ Dias fechados <span>${list.length}</span></h3>
+    <div class="card pad">
+      <p class="muted">Nestes dias o checklist fica pausado, sem cobrança de abertura/fechamento e sem atraso. As <b>quartas-feiras</b> já são fechadas automaticamente (folga semanal) — cadastre aqui só feriados e folgas pontuais.</p>
+      ${list.length ? list.map((c) => `
+      <div class="row compact">
+        <div>
+          <div class="name">${fmtDate(c.date)}</div>
+          ${c.reason ? `<div class="min">${esc(c.reason)}</div>` : ''}
+        </div>
+        <div class="btns"><button class="btn small danger" data-act="removeClosedDay" data-date="${esc(c.date)}">Remover</button></div>
+      </div>`).join('') : '<p class="muted">Nenhum dia fechado cadastrado.</p>'}
+      <form id="closedDayForm" class="form">
+        <label>Data
+          <input name="date" type="date" required>
+        </label>
+        <label>Motivo
+          <input name="reason" maxlength="200" placeholder="ex.: Ano Novo">
+        </label>
+        <button class="btn primary block" type="submit">Adicionar dia fechado</button>
+      </form>
+    </div>
+  </section>`;
 }
 
 function viewUsers() {
@@ -1681,6 +1722,13 @@ const ACT = {
     S.itemFilter = el.dataset.key;
     render();
   },
+  removeClosedDay: async (el) => {
+    if (!confirm(`Remover ${fmtDate(el.dataset.date)} dos dias fechados? O checklist volta a cobrar nesse dia.`)) return;
+    await api('DELETE', `/api/admin/closed-days/${el.dataset.date}`);
+    S.closedDays = (await api('GET', '/api/admin/closed-days')).closedDays;
+    toast('Dia fechado removido');
+    render();
+  },
   newItem: () => {
     openModal('Novo item', itemForm(null), async (fd) => {
       await api('POST', '/api/admin/items', itemBody(fd));
@@ -1918,7 +1966,18 @@ document.addEventListener('change', async (e) => {
 
 document.addEventListener('submit', async (e) => {
   const form = e.target;
-  if (form.id === 'loginForm') {
+  if (form.id === 'closedDayForm') {
+    e.preventDefault();
+    const fd = new FormData(form);
+    try {
+      await api('POST', '/api/admin/closed-days', { date: fd.get('date'), reason: fd.get('reason') || '' });
+      S.closedDays = (await api('GET', '/api/admin/closed-days')).closedDays;
+      toast('Dia fechado cadastrado');
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  } else if (form.id === 'loginForm') {
     e.preventDefault();
     const fd = new FormData(form);
     try {

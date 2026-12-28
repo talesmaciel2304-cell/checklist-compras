@@ -5,6 +5,16 @@
 // a data (AAAA-MM-DD), a hora (HH:MM) e o que foi feito. Esse histórico aparece na aba "Sobre".
 const CHANGELOG = [
   {
+    version: '1.5.0',
+    date: '2026-12-28',
+    time: '11:46',
+    changes: [
+      'Dias fechados: às quartas-feiras (folga semanal) e nos feriados cadastrados, o checklist fica pausado — aparece "Loja fechada neste dia" e não há cobrança de abertura/fechamento nem marcação de atraso.',
+      'Já cadastrados para a GAUCHERIA: 31/12/2026 (Véspera de Ano Novo) e 01/01/2027 (Ano Novo).',
+      'Na aba Itens, o administrador cadastra e remove dias fechados na seção "Dias fechados".',
+    ],
+  },
+  {
     version: '1.4.0',
     date: '2026-12-28',
     time: '01:52',

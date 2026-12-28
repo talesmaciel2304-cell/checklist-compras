@@ -32,6 +32,7 @@ const { registerVendasRoutes } = require('./vendas');
 const { registerEmbalagemRoutes } = require('./embalagem');
 const { registerLossRoutes } = require('./perdas');
 const { cleanWindow, windowState, checkedLate } = require('./janela');
+const { isClosedDay } = require('./fechado');
 const { createMailer } = require('./mailer');
 const { registerSenhaRoutes, cleanEmail } = require('./senha');
 const { UNITS } = require('./custos');
@@ -341,6 +342,14 @@ function createApp({ pool, mailer = createMailer() }) {
       OR (i.frequency = 'semanal' AND (i.days & $${pDow}::int) <> 0)
       OR (i.frequency = 'mensal' AND (i.month_day = $${pDom}::int OR (i.month_day > $${pLast}::int AND $${pDom}::int = $${pLast}::int))))`;
 
+    // Dia fechado (quarta de folga ou feriado cadastrado): checklist pausado,
+    // sem selo de atraso nas janelas de abertura/fechamento.
+    const { rows: closedRows } = await pool.query(
+      'SELECT date, reason FROM closed_days WHERE company_id = $1 AND date = $2',
+      [req.user.companyId, date]
+    );
+    const closed = isClosedDay(date, closedRows);
+
     const { rows } = await pool.query(
       `SELECT i.id, i.sector, i.shared_sectors, i.group_name, i.kind, i.name, i.minimum, i.window_start, i.window_end,
               (i.assigned_user_id IS NOT NULL) AS personal,
@@ -356,6 +365,7 @@ function createApp({ pool, mailer = createMailer() }) {
 
     res.json({
       date,
+      closed: { isClosed: closed.closed, reason: closed.reason },
       sectors: SEES_ALL.includes(req.user.role) ? SECTORS : SECTORS.filter((s) => req.user.sectors.includes(s.key)),
       items: rows.map((r) => ({
         id: r.id,
@@ -377,8 +387,8 @@ function createApp({ pool, mailer = createMailer() }) {
         // Janela de conferência (horário de Campo Grande); estado calculado no servidor
         windowStart: r.window_start,
         windowEnd: r.window_end,
-        windowState: windowState(date, r.window_start, r.window_end),
-        windowLate: r.checked_at ? checkedLate(date, r.window_start, r.window_end, r.checked_at) : false,
+        windowState: closed.closed ? null : windowState(date, r.window_start, r.window_end),
+        windowLate: !closed.closed && r.checked_at ? checkedLate(date, r.window_start, r.window_end, r.checked_at) : false,
       })),
     });
   });
@@ -849,6 +859,44 @@ function createApp({ pool, mailer = createMailer() }) {
   });
 
   // Supervisor pode ver a lista (para atribuir tarefas), mas só o administrador cria ou edita usuários
+  // ---------- dias fechados (feriados/folgas; quarta já é folga no código) ----------
+  app.get('/api/admin/closed-days', auth, requireRole('admin'), async (req, res) => {
+    requireCompany(req);
+    const { rows } = await pool.query(
+      `SELECT to_char(date, 'YYYY-MM-DD') AS date, reason FROM closed_days
+        WHERE company_id = $1 ORDER BY date`,
+      [req.user.companyId]
+    );
+    res.json({ closedDays: rows });
+  });
+
+  app.post('/api/admin/closed-days', auth, requireRole('admin'), async (req, res) => {
+    requireCompany(req);
+    const date = String(req.body.date || '');
+    const reason = String(req.body.reason || '').trim().slice(0, 200);
+    if (!isValidDate(date)) throw httpError(400, 'Informe uma data válida');
+    await pool.query(
+      `INSERT INTO closed_days (company_id, date, reason) VALUES ($1, $2, $3)
+       ON CONFLICT (company_id, date) DO UPDATE SET reason = EXCLUDED.reason`,
+      [req.user.companyId, date, reason]
+    );
+    await audit(req.user, 'dia_fechado_cadastrado', `${date}${reason ? ` (${reason})` : ''}`);
+    res.status(201).json({ ok: true, date, reason });
+  });
+
+  app.delete('/api/admin/closed-days/:date', auth, requireRole('admin'), async (req, res) => {
+    requireCompany(req);
+    const date = String(req.params.date || '');
+    if (!isValidDate(date)) throw httpError(400, 'Informe uma data válida');
+    const { rowCount } = await pool.query(
+      'DELETE FROM closed_days WHERE company_id = $1 AND date = $2',
+      [req.user.companyId, date]
+    );
+    if (!rowCount) throw httpError(404, 'Dia fechado não encontrado');
+    await audit(req.user, 'dia_fechado_removido', date);
+    res.json({ ok: true });
+  });
+
   app.get('/api/admin/users', auth, requireRole(...SEES_ALL), async (req, res) => {
     const { rows } = await pool.query(
       `SELECT id, username, name, role, sectors, can_buy, perms, active, address, phone, email, shift_in, shift_out, (photo <> '') AS has_photo

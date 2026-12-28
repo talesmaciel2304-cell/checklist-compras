@@ -2729,3 +2729,55 @@ test('janela de conferência: salva, edita, limpa e preenchimento Abertura/Fecha
   items = (await call('GET', '/api/admin/items', lojaAdmin)).data.items;
   assert.equal(items.find((i) => i.id === 'janela-abertura-teste').windowStart, '15:00');
 });
+
+test('dias fechados: quarta de folga, feriado cadastrado pausa sem atraso, só admin cadastra', async () => {
+  const { isClosedDay } = require('../server/fechado');
+  assert.deepEqual(isClosedDay('2026-12-30', []), { closed: true, reason: 'Folga semanal (quarta-feira)' });
+  assert.deepEqual(isClosedDay('2026-12-28', []), { closed: false, reason: '' });
+  assert.deepEqual(
+    isClosedDay('2027-01-01', [{ date: '2027-01-01', reason: 'Ano Novo' }]),
+    { closed: true, reason: 'Ano Novo' }
+  );
+
+  // Quarta-feira (30/12/2026): checklist fechado mesmo sem cadastro
+  const quarta = (await call('GET', '/api/checklist?date=2026-12-30', lojaAdmin)).data;
+  assert.equal(quarta.closed.isClosed, true);
+  assert.match(quarta.closed.reason, /quarta/);
+  assert.ok(quarta.items.every((i) => i.windowState === null && i.windowLate === false));
+
+  // Dia normal (segunda 28/12/2026): não fechado
+  const normal = (await call('GET', '/api/checklist?date=2026-12-28', lojaAdmin)).data;
+  assert.deepEqual(normal.closed, { isClosed: false, reason: '' });
+
+  // Só admin cadastra/lista/remove: funcionário recebe 403
+  assert.equal((await call('GET', '/api/admin/closed-days', joao)).status, 403);
+  assert.equal((await call('POST', '/api/admin/closed-days', joao, { date: '2027-01-01', reason: 'Ano Novo' })).status, 403);
+  assert.equal((await call('DELETE', '/api/admin/closed-days/2027-01-01', joao)).status, 403);
+
+  // Admin cadastra 31/12/2026 e 01/01/2027; checklist pausa e sem janela atrasada
+  const tarefa = await call('POST', '/api/admin/items', lojaAdmin, {
+    sector: 'recepcao', kind: 'tarefa', name: 'Abertura: tarefa dia fechado teste', group: 'Teste',
+    windowStart: '16:30', windowEnd: '18:00',
+  });
+  assert.equal(tarefa.status, 201, JSON.stringify(tarefa.data));
+  for (const [date, reason] of [['2026-12-31', 'Véspera de Ano Novo'], ['2027-01-01', 'Ano Novo']]) {
+    const created = await call('POST', '/api/admin/closed-days', lojaAdmin, { date, reason });
+    assert.equal(created.status, 201, JSON.stringify(created.data));
+    const dia = (await call('GET', `/api/checklist?date=${date}`, lojaAdmin)).data;
+    assert.deepEqual(dia.closed, { isClosed: true, reason });
+    const item = dia.items.find((i) => i.id === tarefa.data.id);
+    assert.equal(item.windowState, null, 'sem selo de janela em dia fechado');
+    assert.equal(item.windowLate, false, 'sem atraso em dia fechado');
+  }
+  const lista = (await call('GET', '/api/admin/closed-days', lojaAdmin)).data.closedDays;
+  assert.ok(lista.some((c) => c.date === '2026-12-31' && c.reason === 'Véspera de Ano Novo'));
+  assert.ok(lista.some((c) => c.date === '2027-01-01' && c.reason === 'Ano Novo'));
+
+  // Data inválida é recusada; remover volta a cobrar e remover de novo dá 404
+  assert.equal((await call('POST', '/api/admin/closed-days', lojaAdmin, { date: '31/12/2026' })).status, 400);
+  assert.equal((await call('DELETE', '/api/admin/closed-days/2027-01-01', lojaAdmin)).status, 200);
+  const reaberto = (await call('GET', '/api/checklist?date=2027-01-01', lojaAdmin)).data;
+  assert.equal(reaberto.closed.isClosed, false);
+  assert.equal((await call('DELETE', '/api/admin/closed-days/2027-01-01', lojaAdmin)).status, 404);
+  await call('DELETE', '/api/admin/closed-days/2026-12-31', lojaAdmin);
+});
