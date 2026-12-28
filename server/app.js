@@ -157,7 +157,7 @@ function visibility(user, params, alias = 'i') {
   const pUser = params.length;
   params.push(user.sectors);
   const pSectors = params.length;
-  return `(${alias}.assigned_user_id = $${pUser} OR (${alias}.assigned_user_id IS NULL AND ${alias}.sector = ANY($${pSectors}::text[])))`;
+  return `(${alias}.assigned_user_id = $${pUser} OR (${alias}.assigned_user_id IS NULL AND (${alias}.sector = ANY($${pSectors}::text[]) OR string_to_array(${alias}.shared_sectors, ',') && $${pSectors}::text[])))`;
 }
 
 function createApp({ pool, mailer = createMailer() }) {
@@ -328,7 +328,7 @@ function createApp({ pool, mailer = createMailer() }) {
     const params = [req.user.companyId, date];
     const vis = visibility(req.user, params);
     params.push(sector);
-    const sectorSql = `($${params.length}::text IS NULL OR i.sector = $${params.length})`;
+    const sectorSql = `($${params.length}::text IS NULL OR i.sector = $${params.length} OR $${params.length} = ANY(string_to_array(i.shared_sectors, ',')))`;
 
     // Só aparece o que é devido nesta data: diário sempre; semanal nos dias escolhidos; mensal no dia do mês
     const dom = Number(date.slice(8, 10));
@@ -342,7 +342,7 @@ function createApp({ pool, mailer = createMailer() }) {
       OR (i.frequency = 'mensal' AND (i.month_day = $${pDom}::int OR (i.month_day > $${pLast}::int AND $${pDom}::int = $${pLast}::int))))`;
 
     const { rows } = await pool.query(
-      `SELECT i.id, i.sector, i.group_name, i.kind, i.name, i.minimum, i.window_start, i.window_end,
+      `SELECT i.id, i.sector, i.shared_sectors, i.group_name, i.kind, i.name, i.minimum, i.window_start, i.window_end,
               (i.assigned_user_id IS NOT NULL) AS personal,
               c.id AS check_id, c.status, c.qty, c.note, c.checked_at, c.bought, c.confirmed_at, u.name AS checked_by_name
          FROM items i
@@ -360,6 +360,7 @@ function createApp({ pool, mailer = createMailer() }) {
       items: rows.map((r) => ({
         id: r.id,
         sector: r.sector,
+        sharedSectors: String(r.shared_sectors || '').split(',').filter(Boolean),
         group: r.group_name,
         kind: r.kind,
         name: r.name,
@@ -566,7 +567,7 @@ function createApp({ pool, mailer = createMailer() }) {
     let sectorSql = 'TRUE';
     if (!SEES_ALL.includes(req.user.role)) {
       params.push(req.user.sectors);
-      sectorSql = `i.sector = ANY($${params.length}::text[])`;
+      sectorSql = `(i.sector = ANY($${params.length}::text[]) OR string_to_array(i.shared_sectors, ',') && $${params.length}::text[])`;
     }
     const { rows } = await pool.query(
       `SELECT c.check_date, c.qty, c.note, c.confirmed_at, c.bought, c.bought_at, i.name, i.sector, bu.name AS bought_by
@@ -638,6 +639,7 @@ function createApp({ pool, mailer = createMailer() }) {
   const itemRow = (r) => ({
     id: r.id,
     sector: r.sector,
+    sharedSectors: String(r.shared_sectors || '').split(',').filter(Boolean),
     group: r.group_name,
     kind: r.kind,
     name: r.name,
@@ -680,6 +682,7 @@ function createApp({ pool, mailer = createMailer() }) {
     const days = Array.isArray(body.days) ? body.days.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6) : [];
     const assignedUserId = body.assignedUserId || null;
     if (!SECTOR_KEYS.includes(sector)) throw httpError(400, 'Setor inválido');
+    const sharedSectors = (Array.isArray(body.sharedSectors) ? body.sharedSectors : []).filter((s) => SECTOR_KEYS.includes(s) && s !== sector);
     if (!KINDS.includes(kind)) throw httpError(400, 'Tipo inválido');
     if (!name) throw httpError(400, 'Informe o nome do item');
     const category = String(body.category || 'mercado');
@@ -712,6 +715,7 @@ function createApp({ pool, mailer = createMailer() }) {
       sector, kind, name, group, minimum, days: days.length ? daysToMask(days) : ALL_DAYS,
       assignedUserId, unit, category, frequency, monthDay, cost: Math.round(cost * 10000) / 10000,
       stockQty, stockMin, windowStart: win.start, windowEnd: win.end,
+      sharedSectors: [...new Set(sharedSectors)].join(','),
     };
   }
 
@@ -748,14 +752,14 @@ function createApp({ pool, mailer = createMailer() }) {
   app.post('/api/admin/items', auth, requirePerm('itens'), async (req, res) => {
     const v = await validateItem(req.user.companyId, req.body);
     const { rows } = await pool.query(
-      `INSERT INTO items (id, company_id, sector, group_name, kind, name, minimum, days, assigned_user_id, sort_order, unit, cost, category, frequency, month_day, stock_qty, stock_min, cost_updated_at, cost_source, window_start, window_end, window_configured)
+      `INSERT INTO items (id, company_id, sector, group_name, kind, name, minimum, days, assigned_user_id, sort_order, unit, cost, category, frequency, month_day, stock_qty, stock_min, cost_updated_at, cost_source, window_start, window_end, window_configured, shared_sectors, shared_configured)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,
          COALESCE((SELECT MAX(sort_order) + 1 FROM items WHERE company_id = $2), 0), $10, COALESCE($11::numeric, 0), $12, $13, $14, COALESCE($15::numeric,0), COALESCE($16::numeric,0),
          CASE WHEN COALESCE($11::numeric,0) > 0 THEN now() END,
-         CASE WHEN COALESCE($11::numeric,0) > 0 THEN 'ajuste manual' ELSE '' END, $17, $18, TRUE)
+         CASE WHEN COALESCE($11::numeric,0) > 0 THEN 'ajuste manual' ELSE '' END, $17, $18, TRUE, $19, TRUE)
        RETURNING id`,
       // Sem a permissão de preços, o custo não é gravado (fica 0 em item novo)
-      [newId(), req.user.companyId, v.sector, v.group, v.kind, v.name, v.minimum, v.days, v.assignedUserId, v.unit, hasPerm(req.user, 'precos') ? v.cost : null, v.category, v.frequency, v.monthDay, v.stockQty, v.stockMin, v.windowStart, v.windowEnd]
+      [newId(), req.user.companyId, v.sector, v.group, v.kind, v.name, v.minimum, v.days, v.assignedUserId, v.unit, hasPerm(req.user, 'precos') ? v.cost : null, v.category, v.frequency, v.monthDay, v.stockQty, v.stockMin, v.windowStart, v.windowEnd, v.sharedSectors]
     );
     await audit(req.user, 'item_criado', v.name);
     res.status(201).json({ id: rows[0].id });
@@ -772,10 +776,10 @@ function createApp({ pool, mailer = createMailer() }) {
                         category=$13,
                         frequency=$14, month_day=$15,
                         stock_qty=COALESCE($16::numeric, stock_qty), stock_min=COALESCE($17::numeric, stock_min),
-                        window_start=$18, window_end=$19, window_configured=TRUE
+                        window_start=$18, window_end=$19, window_configured=TRUE, shared_sectors=$20, shared_configured=TRUE
         WHERE id=$9 AND company_id=$10`,
       // Sem a permissão de preços, o custo atual é mantido
-      [v.sector, v.group, v.kind, v.name, v.minimum, v.days, v.assignedUserId, active, req.params.id, req.user.companyId, v.unit, hasPerm(req.user, 'precos') ? v.cost : null, v.category, v.frequency, v.monthDay, v.stockQty, v.stockMin, v.windowStart, v.windowEnd]
+      [v.sector, v.group, v.kind, v.name, v.minimum, v.days, v.assignedUserId, active, req.params.id, req.user.companyId, v.unit, hasPerm(req.user, 'precos') ? v.cost : null, v.category, v.frequency, v.monthDay, v.stockQty, v.stockMin, v.windowStart, v.windowEnd, v.sharedSectors]
     );
     if (!rowCount) throw httpError(404, 'Item não encontrado');
     await audit(req.user, active ? 'item_editado' : 'item_desativado', v.name);

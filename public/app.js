@@ -524,7 +524,7 @@ function viewChecklist() {
 function checkItems(d) {
   const q = normText(S.itemQuery);
   if (q) return d.items.filter((i) => normText(i.name).includes(q));
-  return d.items.filter((i) => i.sector === S.sector);
+  return d.items.filter((i) => i.sector === S.sector || (i.sharedSectors || []).includes(S.sector));
 }
 
 function normText(s) {
@@ -1326,6 +1326,9 @@ function itemForm(item) {
     <label>Setor
       <select name="sector">${sectors.map((s) => `<option value="${esc(s.key)}" ${s.key === v.sector ? 'selected' : ''}>${esc(s.label)}</option>`).join('')}</select>
     </label>
+    <fieldset><legend>Também aparece para</legend>
+      ${sectors.map((s) => `<label class="chk"><input type="checkbox" name="sharedSectors" value="${esc(s.key)}" ${(v.sharedSectors || []).includes(s.key) ? 'checked' : ''}> ${esc(s.label)}</label>`).join('')}
+    </fieldset>
     <label>Tipo
       <select name="kind">
         <option value="estoque" ${v.kind === 'estoque' ? 'selected' : ''}>Estoque (tem / comprar)</option>
@@ -1844,6 +1847,7 @@ const ACT = {
 function itemBody(fd) {
   return {
     sector: fd.get('sector'),
+    sharedSectors: fd.getAll('sharedSectors'),
     kind: fd.get('kind'),
     name: fd.get('name'),
     group: fd.get('group'),

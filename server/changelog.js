@@ -5,6 +5,15 @@
 // a data (AAAA-MM-DD), a hora (HH:MM) e o que foi feito. Esse histórico aparece na aba "Sobre".
 const CHANGELOG = [
   {
+    version: '1.4.0',
+    date: '2026-12-28',
+    time: '01:52',
+    changes: [
+      'Item compartilhado entre setores: no formulário do item, o administrador marca "Também aparece para" e o item passa a aparecer no checklist daquele setor também, sem duplicar.',
+      'Todas as Embalagens (grupo da Cozinha) agora também aparecem para a equipe de Recepção / Frente de caixa.',
+    ],
+  },
+  {
     version: '1.3.1',
     date: '2026-12-28',
     time: '00:06',

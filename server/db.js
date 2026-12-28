@@ -655,6 +655,14 @@ UPDATE items SET window_start = '16:30', window_end = '18:00', window_configured
 UPDATE items SET window_start = '23:00', window_end = '00:30', window_configured = TRUE
  WHERE NOT window_configured AND window_start IS NULL AND window_end IS NULL AND name LIKE 'Fechamento:%';
 
+-- Item compartilhado: além do setor principal, pode aparecer para outro setor
+-- (ex.: Embalagens da Cozinha também visíveis para Recepção/Caixa).
+-- shared_configured marca ajuste manual do administrador (preenchimento inicial roda uma vez).
+ALTER TABLE items ADD COLUMN IF NOT EXISTS shared_sectors TEXT NOT NULL DEFAULT '';
+ALTER TABLE items ADD COLUMN IF NOT EXISTS shared_configured BOOLEAN NOT NULL DEFAULT FALSE;
+UPDATE items SET shared_sectors = 'recepcao', shared_configured = TRUE
+ WHERE NOT shared_configured AND sector = 'cozinha' AND group_name = 'Embalagens';
+
 `;
 
 function createPool(connectionString, { max = 10 } = {}) {
