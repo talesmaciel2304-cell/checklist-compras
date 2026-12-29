@@ -5,6 +5,15 @@
 // a data (AAAA-MM-DD), a hora (HH:MM) e o que foi feito. Esse histórico aparece na aba "Sobre".
 const CHANGELOG = [
   {
+    version: '1.7.0',
+    date: '2026-12-29',
+    time: '17:09',
+    changes: [
+      'No Checklist, as tarefas agora aparecem primeiro — Abertura, depois Fechamento — e os itens de compra vêm abaixo.',
+      'O contador no topo mostra o progresso separado: Tarefas x/y · Itens x/y.',
+    ],
+  },
+  {
     version: '1.6.0',
     date: '2026-12-29',
     time: '00:53',

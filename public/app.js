@@ -545,16 +545,26 @@ function checkListBody(items, searching) {
   const done = items.filter((i) => i.status).length;
   const pct = items.length ? Math.round((done / items.length) * 100) : 0;
   const isToday = S.date === todayISO();
-  // Tarefas ficam sempre num grupo próprio, no fim, separadas dos itens de estoque
+  // Tarefas primeiro (abertura, depois fechamento), itens de compra abaixo
+  const taskLabel = (i) => (i.group === 'Abertura' ? '✅ Tarefas · Abertura'
+    : i.group === 'Fechamento' ? '🌙 Tarefas · Fechamento' : '✅ Tarefas');
   const groupKey = (i) => (i.kind === 'tarefa'
-    ? (searching ? `${sectorLabel(i.sector)} · Tarefas` : 'Tarefas')
+    ? (searching ? `${sectorLabel(i.sector)} · ${taskLabel(i)}` : taskLabel(i))
     : (searching ? `${sectorLabel(i.sector)} · ${i.group || 'Itens'}` : (i.group || 'Itens')));
+  const rank = (g) => (g.includes('Tarefas · Abertura') ? 0
+    : g.includes('Tarefas · Fechamento') ? 1
+      : g.includes('Tarefas') ? 2 : 3);
   const groups = groupBy(items, groupKey)
-    .sort((a, b) => (a[0].endsWith('Tarefas') ? 1 : 0) - (b[0].endsWith('Tarefas') ? 1 : 0));
+    .sort((a, b) => rank(a[0]) - rank(b[0]));
+  const tasks = items.filter((i) => i.kind === 'tarefa');
+  const stock = items.filter((i) => i.kind !== 'tarefa');
+  const counter = tasks.length && stock.length
+    ? `Tarefas ${tasks.filter((i) => i.status).length}/${tasks.length} · Itens ${stock.filter((i) => i.status).length}/${stock.length}`
+    : `${done} de ${items.length} marcados`;
   return `
   <div class="progress-wrap">
     <div class="progress"><div style="width:${pct}%"></div></div>
-    <p class="muted">${done} de ${items.length} marcados · ${fmtDate(S.date)}${isToday ? ' (hoje)' : ''} · ${WD[(new Date(S.date + 'T12:00:00').getDay() + 6) % 7]}</p>
+    <p class="muted">${counter} · ${fmtDate(S.date)}${isToday ? ' (hoje)' : ''} · ${WD[(new Date(S.date + 'T12:00:00').getDay() + 6) % 7]}</p>
   </div>
   ${groups.length ? groups.map(([g, list]) => `
     <section class="group">
