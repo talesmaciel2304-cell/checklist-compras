@@ -1360,6 +1360,8 @@ function itemForm(item) {
     days: [0, 1, 2, 3, 4, 5, 6],
     assignedUserId: '',
     active: true,
+    // Item novo já nasce visível para a equipe toda; o administrador pode desmarcar
+    sharedSectors: sectors.map((s) => s.key),
   };
   const groups = [...new Set(S.items.items.filter((i) => i.sector === v.sector).map((i) => i.group).filter(Boolean))];
   const people = S.users || [];

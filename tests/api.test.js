@@ -2781,3 +2781,49 @@ test('dias fechados: quarta de folga, feriado cadastrado pausa sem atraso, só a
   assert.equal((await call('DELETE', '/api/admin/closed-days/2027-01-01', lojaAdmin)).status, 404);
   await call('DELETE', '/api/admin/closed-days/2026-12-31', lojaAdmin);
 });
+
+test('GAUCHERIA: todos os itens para a equipe toda, tarefa pessoal continua pessoal', async () => {
+  const created = await call('POST', '/api/platform/companies', superToken, {
+    name: 'GAUCHERIA Teste', slug: 'gaucheria',
+    adminUsername: 'diretor', adminName: 'Diretor Teste', adminPassword: 'diretor123',
+    useTemplate: false,
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.data));
+  const admin = (await call('POST', '/api/login', null, { company: 'gaucheria', username: 'diretor', password: 'diretor123' })).data.token;
+  await call('POST', '/api/admin/users', admin, {
+    username: 'recepcao1', name: 'Recepção Teste', password: 'recep123', role: 'user', sectors: ['recepcao'], canBuy: false,
+  });
+  const recepcao = (await call('POST', '/api/login', null, { company: 'gaucheria', username: 'recepcao1', password: 'recep123' })).data.token;
+
+  // Item da Cozinha sem compartilhamento e tarefa pessoal do admin
+  const item = await call('POST', '/api/admin/items', admin, {
+    sector: 'cozinha', kind: 'estoque', name: 'Laranja teste compartilhada', group: 'Verduras/Frutas', unit: 'kg',
+  });
+  assert.equal(item.status, 201, JSON.stringify(item.data));
+  const users = (await call('GET', '/api/admin/users', admin)).data.users;
+  const adminId = users.find((u) => u.username === 'diretor').id;
+  const tarefa = await call('POST', '/api/admin/items', admin, {
+    sector: 'cozinha', kind: 'tarefa', name: 'Tarefa pessoal teste', group: 'Teste', assignedUserId: adminId,
+  });
+  assert.equal(tarefa.status, 201, JSON.stringify(tarefa.data));
+
+  // Antes da migração, a Recepção não vê o item da Cozinha
+  let check = (await call('GET', `/api/checklist?date=${todayISO()}`, recepcao)).data;
+  assert.ok(!check.items.some((i) => i.id === item.data.id));
+
+  // Migração compartilha todos os itens da GAUCHERIA com os outros setores
+  await migrate(pool);
+  const items = (await call('GET', '/api/admin/items', admin)).data.items;
+  assert.deepEqual(items.find((i) => i.id === item.data.id).sharedSectors.sort(), ['producao', 'recepcao']);
+  check = (await call('GET', `/api/checklist?date=${todayISO()}`, recepcao)).data;
+  assert.ok(check.items.some((i) => i.id === item.data.id), 'Recepção passa a ver item da Cozinha');
+  assert.ok(!check.items.some((i) => i.id === tarefa.data.id), 'tarefa pessoal continua só do responsável');
+
+  // Se o admin desmarcar depois, a migração não reaplica
+  await call('PUT', `/api/admin/items/${item.data.id}`, admin, {
+    sector: 'cozinha', kind: 'estoque', name: 'Laranja teste compartilhada', group: 'Verduras/Frutas', unit: 'kg', sharedSectors: [],
+  });
+  await migrate(pool);
+  const after = (await call('GET', '/api/admin/items', admin)).data.items.find((i) => i.id === item.data.id);
+  assert.deepEqual(after.sharedSectors, [], 'ajuste manual posterior é respeitado');
+});

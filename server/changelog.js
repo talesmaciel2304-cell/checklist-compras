@@ -5,6 +5,15 @@
 // a data (AAAA-MM-DD), a hora (HH:MM) e o que foi feito. Esse histórico aparece na aba "Sobre".
 const CHANGELOG = [
   {
+    version: '1.6.0',
+    date: '2026-12-29',
+    time: '00:53',
+    changes: [
+      'Todos os itens da GAUCHERIA agora aparecem para a equipe toda, em qualquer setor — sem duplicar o item. Item novo já nasce compartilhado com todos os setores; o administrador pode desmarcar no formulário do item.',
+      'As tarefas pessoais continuam aparecendo só para a pessoa responsável.',
+    ],
+  },
+  {
     version: '1.5.0',
     date: '2026-12-28',
     time: '11:46',

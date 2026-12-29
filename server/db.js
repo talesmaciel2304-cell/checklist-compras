@@ -663,6 +663,25 @@ ALTER TABLE items ADD COLUMN IF NOT EXISTS shared_configured BOOLEAN NOT NULL DE
 UPDATE items SET shared_sectors = 'recepcao', shared_configured = TRUE
  WHERE NOT shared_configured AND sector = 'cozinha' AND group_name = 'Embalagens';
 
+-- GAUCHERIA: todos os itens aparecem para a equipe toda (decisão do Tales em
+-- 29/12/2026). Preenchimento uma vez por item: all_shared_configured marca que
+-- já passou por aqui, então se o administrador desmarcar um setor depois, a
+-- migração não reaplica. Tarefas pessoais continuam só da pessoa responsável
+-- (a visibilidade de item atribuído não depende de setor).
+ALTER TABLE items ADD COLUMN IF NOT EXISTS all_shared_configured BOOLEAN NOT NULL DEFAULT FALSE;
+UPDATE items i
+   SET shared_sectors = CASE i.sector
+         WHEN 'cozinha' THEN 'recepcao,producao'
+         WHEN 'recepcao' THEN 'cozinha,producao'
+         ELSE 'cozinha,recepcao'
+       END,
+       shared_configured = TRUE,
+       all_shared_configured = TRUE
+  FROM companies c
+ WHERE c.id = i.company_id
+   AND c.slug = 'gaucheria'
+   AND NOT i.all_shared_configured;
+
 -- Dias fechados cadastrados (feriados/folgas pontuais): checklist pausado,
 -- sem cobrança nem atraso. Quarta-feira (folga semanal) é regra no código
 -- (server/fechado.js), não precisa cadastrar aqui.
