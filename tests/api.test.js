@@ -719,6 +719,7 @@ test('compras: categoria do item, lista com categoria, "já comprado" e desfazer
 
   const admin = (await call('GET', '/api/admin/items', lojaAdmin)).data;
   assert.ok(admin.categories.some((c) => c.key === 'bebidas' && c.via === 'entrega'));
+  assert.ok(admin.categories.some((c) => c.key === 'paes' && c.label === 'Pães' && c.via === 'entrega'));
   const itemId = admin.items.find((i) => i.name === 'Refrigerante teste (categoria)').id;
 
   assert.equal((await call('PUT', '/api/checks', joao, { itemId, date: hoje, status: 'comprar', qty: '2 caixas' })).status, 200);
@@ -2698,7 +2699,9 @@ test('janela de conferência: salva, edita, limpa e preenchimento Abertura/Fecha
   const inCheck = check.items.find((i) => i.id === it.id);
   assert.equal(inCheck.windowStart, '23:00');
   assert.equal(inCheck.windowEnd, '00:30');
-  assert.ok(['antes', 'dentro', 'atrasada'].includes(inCheck.windowState));
+  // Em dia fechado (quarta/feriado) o estado é null: sem cobrança de janela
+  if (check.closed?.isClosed) assert.equal(inCheck.windowState, null);
+  else assert.ok(['antes', 'dentro', 'atrasada'].includes(inCheck.windowState));
 
   // Limpar a janela: fica sem janela e a migração não reaplica
   await call('PUT', `/api/admin/items/${it.id}`, lojaAdmin, {

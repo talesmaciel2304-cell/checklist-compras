@@ -5,6 +5,15 @@
 // a data (AAAA-MM-DD), a hora (HH:MM) e o que foi feito. Esse histórico aparece na aba "Sobre".
 const CHANGELOG = [
   {
+    version: '1.8.0',
+    date: '2026-12-30',
+    time: '01:49',
+    changes: [
+      'Nova categoria de compra "Pães (pedir para entregar)", como o Hortifruti: na lista de compras e no texto do WhatsApp, os pães aparecem no bloco de pedir para entregar, não mais no Mercado.',
+      'Os 5 itens do grupo Pães da GAUCHERIA foram movidos para a nova categoria.',
+    ],
+  },
+  {
     version: '1.7.0',
     date: '2026-12-29',
     time: '17:09',

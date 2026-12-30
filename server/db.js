@@ -682,6 +682,20 @@ UPDATE items i
    AND c.slug = 'gaucheria'
    AND NOT i.all_shared_configured;
 
+-- GAUCHERIA: pães têm categoria própria de compra, "pedir para entregar"
+-- como o hortifruti (decisão do Tales em 30/12/2026). Uma vez por item:
+-- paes_category_configured marca que já passou por aqui, então um ajuste
+-- manual posterior do administrador não é desfeito pela migração.
+ALTER TABLE items ADD COLUMN IF NOT EXISTS paes_category_configured BOOLEAN NOT NULL DEFAULT FALSE;
+UPDATE items i
+   SET category = 'paes',
+       paes_category_configured = TRUE
+  FROM companies c
+ WHERE c.id = i.company_id
+   AND c.slug = 'gaucheria'
+   AND i.group_name = 'Pães'
+   AND NOT i.paes_category_configured;
+
 -- Dias fechados cadastrados (feriados/folgas pontuais): checklist pausado,
 -- sem cobrança nem atraso. Quarta-feira (folga semanal) é regra no código
 -- (server/fechado.js), não precisa cadastrar aqui.

@@ -37,6 +37,7 @@ const PURCHASE_CATEGORIES = [
   { key: 'bebidas', label: 'Bebidas', via: 'entrega' },
   { key: 'carnes', label: 'Carnes e frios', via: 'entrega' },
   { key: 'hortifruti', label: 'Hortifruti', via: 'entrega' },
+  { key: 'paes', label: 'Pães', via: 'entrega' },
   { key: 'outros', label: 'Outros', via: 'mercado' },
 ];
 const PURCHASE_CAT_KEYS = PURCHASE_CATEGORIES.map((c) => c.key);
